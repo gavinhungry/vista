@@ -2,16 +2,22 @@
 //! for minimized ones, over a blurred copy of the wallpaper. Drawn with
 //! DirectComposition; DWM composites the thumbnails above it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 use windows::Win32::Graphics::Direct2D::{
-  D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1DeviceContext,
+  D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
+  ID2D1DeviceContext,
 };
-use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual3};
-use windows::Win32::Graphics::DirectWrite::{DWRITE_MEASURING_MODE_NATURAL, IDWriteTextFormat};
+use windows::Win32::Graphics::DirectComposition::{
+  IDCompositionSurface, IDCompositionTarget, IDCompositionVisual3,
+};
+use windows::Win32::Graphics::DirectWrite::{
+  DWRITE_HIT_TEST_METRICS, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_ALIGNMENT_LEADING,
+  DWRITE_TEXT_METRICS, IDWriteTextFormat, IDWriteTextLayout,
+};
 use windows::Win32::Graphics::Dwm::{
   DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
   DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail,
@@ -22,8 +28,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-  INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-  SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_MENU,
+  GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+  SendInput, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_A, VK_CONTROL,
+  VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
+  VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
   CHILDID_SELF, CreateWindowExW, DefWindowProcW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
@@ -32,17 +40,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
   LoadCursorW, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
   SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SetCursor,
   SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
-  WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR,
-  WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+  WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+  WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result, w};
-use windows_numerics::Matrix4x4;
+use windows_numerics::{Matrix4x4, Vector2};
 
 use crate::enumerate::{self, Rect, WindowInfo};
 use crate::gfx::{self, Gfx};
 use crate::icon;
 use crate::layout;
 use crate::log;
+use crate::search::{self, Field, Motion};
 use crate::timing::{self, Timing};
 use crate::wallpaper::{self, Backdrop};
 
@@ -64,6 +73,15 @@ const DURATION: Duration = Duration::from_millis(250);
 /// Size of a minimized window's card when it starts animating in, relative
 /// to its slot.
 const CARD_START_SCALE: f32 = 0.3;
+
+/// Search box size, padding, font size and the space above and below it, at
+/// 96 DPI. The box is pill-shaped.
+const SEARCH_WIDTH: i32 = 440;
+const SEARCH_HEIGHT: i32 = 40;
+const SEARCH_PADDING: i32 = 14;
+const SEARCH_FONT: i32 = 14;
+const SEARCH_MARGIN: i32 = 24;
+const SEARCH_PLACEHOLDER: &str = "Type to filter windows";
 
 #[derive(Debug, Clone, Copy)]
 struct RectF {
@@ -120,9 +138,18 @@ impl From<Rect> for RectF {
 
 enum Content {
   Thumbnail(isize),
-  Card(IDCompositionVisual3),
+  Card(Card),
   /// Thumbnail registration failed; nothing to show.
   None,
+}
+
+/// A minimized window's card: a background, and its icon and title in a
+/// separate visual so they can stay unscaled while the background grows.
+struct Card {
+  frame: IDCompositionVisual3,
+  face: IDCompositionVisual3,
+  /// Width both were drawn at, to scale them to their current size.
+  drawn_width: f32,
 }
 
 struct Slot {
@@ -135,12 +162,14 @@ struct Slot {
   to: RectF,
   prev_to: RectF,
   content: Content,
-  /// Width a card was drawn at, to scale it to its current size.
-  drawn_width: f32,
   /// Hover effect, 0..1: grown when hovered.
   lift: Fade,
   /// Set while waiting for the window to close after a middle-click.
   watch: Option<HWINEVENTHOOK>,
+  /// Whether the window matches the filter query.
+  visible: bool,
+  /// Opacity from the filter, 0..1.
+  shown: Fade,
 }
 
 struct Animation {
@@ -171,7 +200,17 @@ struct Scene {
   sharp: IDCompositionVisual3,
   blurred: IDCompositionVisual3,
   cards: IDCompositionVisual3,
+  search: IDCompositionVisual3,
   backdrop: Option<Backdrop>,
+}
+
+/// The search box's surface, sized for the current monitor and DPI.
+struct SearchBox {
+  surface: IDCompositionSurface,
+  width: f32,
+  height: f32,
+  /// How far the text is scrolled left to keep the caret in view.
+  scroll: Cell<f32>,
 }
 
 struct Overlay {
@@ -187,15 +226,22 @@ struct Overlay {
   handing_off: bool,
   /// Window to give the foreground once the overlay has closed.
   pending_focus: Option<HWND>,
-  /// Window whose slot is hovered, and so lifted.
-  hovered: Option<HWND>,
+  /// Highlighted window, lifted: picked with the keyboard or hovered. While
+  /// set, the search box doesn't take typing.
+  highlight: Option<HWND>,
   /// Whether a WM_MOUSELEAVE has been requested.
   tracking_leave: bool,
+  /// Last cursor position seen, so only real moves change the highlight.
+  last_cursor: POINT,
   /// Layout area and gap, kept to re-lay out after a window closes.
   area: Rect,
   gap: i32,
   /// Progress, 0..1, from each slot's `prev_to` to its `to`.
   relayout: Fade,
+  /// Filter typed while open, and the first half of a surrogate pair.
+  field: Field,
+  high_surrogate: Option<u16>,
+  search: Option<SearchBox>,
 }
 
 thread_local! {
@@ -251,11 +297,15 @@ pub fn create() -> Result<()> {
       animate: true,
       handing_off: false,
       pending_focus: None,
-      hovered: None,
+      highlight: None,
       tracking_leave: false,
+      last_cursor: POINT::default(),
       area: Rect::default(),
       gap: 0,
       relayout: Fade::at(1.0),
+      field: Field::default(),
+      high_surrogate: None,
+      search: None,
     }));
   }
   Ok(())
@@ -268,10 +318,12 @@ fn build_scene(hwnd: HWND) -> Result<Scene> {
   let sharp = gfx.visual()?;
   let blurred = gfx.visual()?;
   let cards = gfx.visual()?;
+  let search = gfx.visual()?;
   unsafe {
     root.AddVisual(&sharp, true, None)?;
     root.AddVisual(&blurred, true, &sharp)?;
     root.AddVisual(&cards, true, &blurred)?;
+    root.AddVisual(&search, true, &cards)?;
     target.SetRoot(&root)?;
   }
   Ok(Scene {
@@ -280,6 +332,7 @@ fn build_scene(hwnd: HWND) -> Result<Scene> {
     sharp,
     blurred,
     cards,
+    search,
     backdrop: None,
   })
 }
@@ -348,7 +401,11 @@ pub fn is_open() -> bool {
 }
 
 pub fn is_animating() -> bool {
-  with(|o| o.animation.is_some() || !o.relayout.done() || o.slots.iter().any(|s| !s.lift.done()))
+  with(|o| {
+    o.animation.is_some()
+      || !o.relayout.done()
+      || o.slots.iter().any(|s| !s.lift.done() || !s.shown.done())
+  })
 }
 
 /// Region of the window to show: its visible frame, excluding the invisible
@@ -401,21 +458,13 @@ fn card_icon_size(dpi: u32, card: RectF) -> i32 {
     .max(1)
 }
 
-fn draw_card(
-  gfx: &Gfx,
-  dc: &ID2D1DeviceContext,
-  dpi: u32,
-  window: &WindowInfo,
-  size: RectF,
-  text_format: &IDWriteTextFormat,
-) -> Result<()> {
+fn draw_card_frame(dc: &ID2D1DeviceContext, dpi: u32, size: RectF) -> Result<()> {
   let (w, h) = (size.width, size.height);
   let d = |px: i32| scale(dpi, px) as f32;
   unsafe {
     dc.Clear(None);
     let fill = dc.CreateSolidColorBrush(&gfx::color(48, 48, 54, 1.0), None)?;
     let border = dc.CreateSolidColorBrush(&gfx::color(72, 72, 80, 1.0), None)?;
-    let text = dc.CreateSolidColorBrush(&gfx::color(230, 230, 235, 1.0), None)?;
     let stroke = d(1).max(1.0);
     let card = D2D1_ROUNDED_RECT {
       rect: gfx::rect_f(
@@ -429,7 +478,24 @@ fn draw_card(
     };
     dc.FillRoundedRectangle(&card, &fill);
     dc.DrawRoundedRectangle(&card, &border, stroke, None);
+  }
+  Ok(())
+}
 
+/// The card's icon and title, on a transparent background.
+fn draw_card_face(
+  gfx: &Gfx,
+  dc: &ID2D1DeviceContext,
+  dpi: u32,
+  window: &WindowInfo,
+  size: RectF,
+  text_format: &IDWriteTextFormat,
+) -> Result<()> {
+  let (w, h) = (size.width, size.height);
+  let d = |px: i32| scale(dpi, px) as f32;
+  unsafe {
+    dc.Clear(None);
+    let text = dc.CreateSolidColorBrush(&gfx::color(230, 230, 235, 1.0), None)?;
     let text_h = d(24);
     let gap = d(8);
     let icon_size = card_icon_size(dpi, size);
@@ -466,19 +532,227 @@ fn draw_card(
   Ok(())
 }
 
-fn make_card(scene: &Scene, dpi: u32, window: &WindowInfo, to: RectF) -> Result<Content> {
+/// Draws a card's background and its icon and title at `size`, so both are
+/// sharp when shown at that size.
+fn card_surfaces(
+  scene: &Scene,
+  dpi: u32,
+  window: &WindowInfo,
+  size: RectF,
+) -> Result<(IDCompositionSurface, IDCompositionSurface)> {
   let gfx = &scene.gfx;
-  let surface = gfx.surface(to.width as i32, to.height as i32)?;
+  let frame = gfx.surface(size.width as i32, size.height as i32)?;
+  gfx.draw(&frame, |dc| draw_card_frame(dc, dpi, size))?;
+  let face = gfx.surface(size.width as i32, size.height as i32)?;
   let text_format = gfx.text_format(scale(dpi, 14) as f32)?;
-  gfx.draw(&surface, |dc| {
-    draw_card(gfx, dc, dpi, window, to, &text_format)
+  gfx.draw(&face, |dc| {
+    draw_card_face(gfx, dc, dpi, window, size, &text_format)
   })?;
-  let visual = gfx.visual()?;
+  Ok((frame, face))
+}
+
+fn make_card(scene: &Scene, dpi: u32, window: &WindowInfo, to: RectF) -> Result<Content> {
+  let (frame_surface, face_surface) = card_surfaces(scene, dpi, window, to)?;
+  let frame = scene.gfx.visual()?;
+  let face = scene.gfx.visual()?;
   unsafe {
-    visual.SetContent(&surface)?;
-    scene.cards.AddVisual(&visual, true, None)?;
+    frame.SetContent(&frame_surface)?;
+    face.SetContent(&face_surface)?;
+    scene.cards.AddVisual(&frame, true, None)?;
+    scene.cards.AddVisual(&face, true, &frame)?;
   }
-  Ok(Content::Card(visual))
+  Ok(Content::Card(Card {
+    frame,
+    face,
+    drawn_width: to.width,
+  }))
+}
+
+/// Text area of the search box, and the caret and selection positions within
+/// the text, all in pixels.
+struct SearchText {
+  layout: IDWriteTextLayout,
+  caret: f32,
+  selection: (f32, f32),
+}
+
+fn search_text(gfx: &Gfx, dpi: u32, h: f32, field: &Field) -> Result<SearchText> {
+  unsafe {
+    let format = gfx.text_format(scale(dpi, SEARCH_FONT) as f32)?;
+    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+    let units: Vec<u16> = if field.is_empty() {
+      SEARCH_PLACEHOLDER.encode_utf16().collect()
+    } else {
+      field.units().to_vec()
+    };
+    // Wide enough that the text is never trimmed; it scrolls instead.
+    let layout = gfx.dwrite.CreateTextLayout(&units, &format, 100_000.0, h)?;
+    let x_at = |pos: usize| -> Result<f32> {
+      let (mut x, mut y) = (0.0, 0.0);
+      let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+      layout.HitTestTextPosition(pos as u32, false, &mut x, &mut y, &mut metrics)?;
+      Ok(x)
+    };
+    let (caret, selection) = if field.is_empty() {
+      (0.0, (0.0, 0.0))
+    } else {
+      let (start, end) = field.selection();
+      (x_at(field.caret())?, (x_at(start)?, x_at(end)?))
+    };
+    Ok(SearchText {
+      layout,
+      caret,
+      selection,
+    })
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_search_box(
+  gfx: &Gfx,
+  dc: &ID2D1DeviceContext,
+  dpi: u32,
+  w: f32,
+  h: f32,
+  field: &Field,
+  focused: bool,
+  scroll: &Cell<f32>,
+) -> Result<()> {
+  let d = |px: i32| scale(dpi, px) as f32;
+  unsafe {
+    dc.Clear(None);
+    // Dark and translucent over the blurred backdrop, like Windows' dark
+    // mode acrylic.
+    let fill = dc.CreateSolidColorBrush(&gfx::color(28, 28, 32, 0.6), None)?;
+    let border = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.10), None)?;
+    let text = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.95), None)?;
+    let dim = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.6), None)?;
+    let placeholder = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.35), None)?;
+    let selected = dc.CreateSolidColorBrush(&gfx::color(0, 120, 212, 0.7), None)?;
+    let stroke = d(1).max(1.0);
+    let pill = D2D1_ROUNDED_RECT {
+      rect: gfx::rect_f(
+        stroke / 2.0,
+        stroke / 2.0,
+        w - stroke / 2.0,
+        h - stroke / 2.0,
+      ),
+      radiusX: h / 2.0,
+      radiusY: h / 2.0,
+    };
+    dc.FillRoundedRectangle(&pill, &fill);
+    dc.DrawRoundedRectangle(&pill, &border, stroke, None);
+
+    // Search glyph on the left.
+    let pad = d(SEARCH_PADDING);
+    let glyph_size = d(SEARCH_FONT);
+    let glyph_format = gfx.text_format_in(w!("Segoe Fluent Icons"), glyph_size)?;
+    dc.DrawText(
+      &[0xE721],
+      &glyph_format,
+      &gfx::rect_f(pad, 0.0, pad + glyph_size, h),
+      &dim,
+      D2D1_DRAW_TEXT_OPTIONS_NONE,
+      DWRITE_MEASURING_MODE_NATURAL,
+    );
+
+    let left = pad + glyph_size + d(10);
+    let right = w - pad;
+    let caret_w = stroke;
+    let avail = right - left - caret_w;
+    let st = search_text(gfx, dpi, h, field)?;
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    st.layout.GetMetrics(&mut metrics)?;
+    let text_w = if field.is_empty() {
+      0.0
+    } else {
+      metrics.widthIncludingTrailingWhitespace
+    };
+    // Scroll just enough to keep the caret in view, and no further than
+    // the end of the text.
+    let mut s = scroll.get();
+    s = s.min(st.caret).max(st.caret - avail);
+    s = s.min((text_w - avail).max(0.0)).max(0.0);
+    scroll.set(s);
+    let x = left - s;
+
+    dc.PushAxisAlignedClip(
+      &gfx::rect_f(left, 0.0, right, h),
+      D2D1_ANTIALIAS_MODE_ALIASED,
+    );
+    let (sel_start, sel_end) = st.selection;
+    let line_top = h * 0.25;
+    let line_bottom = h * 0.75;
+    if focused && sel_end > sel_start {
+      dc.FillRectangle(
+        &gfx::rect_f(x + sel_start, line_top, x + sel_end, line_bottom),
+        &selected,
+      );
+    }
+    dc.DrawTextLayout(
+      Vector2 { x, y: 0.0 },
+      &st.layout,
+      if field.is_empty() {
+        &placeholder
+      } else {
+        &text
+      },
+      D2D1_DRAW_TEXT_OPTIONS_NONE,
+    );
+    if focused {
+      let caret_x = (x + st.caret).round();
+      dc.FillRectangle(
+        &gfx::rect_f(caret_x, line_top, caret_x + caret_w, line_bottom),
+        &text,
+      );
+    }
+    dc.PopAxisAlignedClip();
+  }
+  Ok(())
+}
+
+/// Redraws the search box for the current text and focus.
+fn draw_search(o: &Overlay) {
+  let (Some(scene), Some(search)) = (&o.scene, &o.search) else {
+    return;
+  };
+  let dpi = unsafe { GetDpiForWindow(o.hwnd) };
+  let result = scene.gfx.draw(&search.surface, |dc| {
+    draw_search_box(
+      &scene.gfx,
+      dc,
+      dpi,
+      search.width,
+      search.height,
+      &o.field,
+      o.highlight.is_none(),
+      &search.scroll,
+    )
+  });
+  if let Err(e) = result {
+    log!("drawing search box failed: {e}");
+  }
+}
+
+/// Creates the search box's surface at `rect`, in client coordinates.
+fn setup_search(o: &mut Overlay, rect: RectF) -> Result<()> {
+  let Some(scene) = &o.scene else {
+    return Ok(());
+  };
+  let surface = scene.gfx.surface(rect.width as i32, rect.height as i32)?;
+  unsafe {
+    scene.search.SetContent(&surface)?;
+    scene.search.SetOffsetX2(rect.left)?;
+    scene.search.SetOffsetY2(rect.top)?;
+  }
+  o.search = Some(SearchBox {
+    surface,
+    width: rect.width,
+    height: rect.height,
+    scroll: Cell::new(0.0),
+  });
+  draw_search(o);
+  Ok(())
 }
 
 /// Where a slot is drawn at the given openness, before any hover lift.
@@ -493,30 +767,41 @@ fn apply(o: &Overlay, openness: f32) {
   let lift = scale(unsafe { GetDpiForWindow(o.hwnd) }, HOVER_LIFT) as f32;
   unsafe {
     let _ = scene.blurred.SetOpacity2(openness);
+    let _ = scene.search.SetOpacity2(openness);
     for slot in &o.slots {
       let r = slot_rect(o, slot, openness).grown(lift * slot.lift.current());
+      let shown = slot.shown.current();
       match &slot.content {
         Content::Thumbnail(thumb) => {
+          // Filtered-out windows fade back in as they return to their real
+          // positions, so the desktop is whole again once closed.
+          let opacity = shown.max(1.0 - openness);
           let props = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION,
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY,
             rcDestination: r.to_rect(),
+            opacity: (opacity * 255.0).round() as u8,
             ..Default::default()
           };
           let _ = DwmUpdateThumbnailProperties(*thumb, &props);
         }
-        Content::Card(visual) => {
-          let s = r.width / slot.drawn_width;
-          let m = Matrix4x4 {
-            m11: s,
-            m22: s,
-            m33: 1.0,
-            m44: 1.0,
-            m41: r.left,
-            m42: r.top,
-            ..Default::default()
-          };
-          let _ = visual.SetTransform2(&m);
-          let _ = visual.SetOpacity2(openness);
+        Content::Card(card) => {
+          // The background grows on hover; the icon and title don't, so they
+          // stay at the size they were drawn at and never blur.
+          let base = slot_rect(o, slot, openness);
+          for (visual, rect) in [(&card.frame, r), (&card.face, base)] {
+            let s = rect.width / card.drawn_width;
+            let m = Matrix4x4 {
+              m11: s,
+              m22: s,
+              m33: 1.0,
+              m44: 1.0,
+              m41: rect.left,
+              m42: rect.top,
+              ..Default::default()
+            };
+            let _ = visual.SetTransform2(&m);
+            let _ = visual.SetOpacity2(openness * shown);
+          }
         }
         Content::None => {}
       }
@@ -561,9 +846,19 @@ pub fn show(include_minimized: bool, animate: bool) {
   };
   let pad = scale(dpi, 48);
   let work = to_client(monitor.work);
+  // The search box sits at the top centre; the grid goes below it.
+  let margin = scale(dpi, SEARCH_MARGIN);
+  let search_w = scale(dpi, SEARCH_WIDTH).min(work.width() - 2 * pad).max(1);
+  let search_h = scale(dpi, SEARCH_HEIGHT);
+  let search_rect = RectF {
+    left: ((work.left + work.right - search_w) / 2) as f32,
+    top: (work.top + margin) as f32,
+    width: search_w as f32,
+    height: search_h as f32,
+  };
   let area = Rect {
     left: work.left + pad,
-    top: work.top + pad,
+    top: work.top + margin + search_h + margin,
     right: work.right - pad,
     bottom: work.bottom - pad,
   };
@@ -619,18 +914,27 @@ pub fn show(include_minimized: bool, animate: bool) {
         to,
         prev_to: to,
         content,
-        drawn_width: to.width,
         lift: Fade::default(),
         watch: None,
+        visible: true,
+        shown: Fade::at(1.0),
       });
     }
     o.slots = slots;
+    o.field.clear();
+    o.high_surrogate = None;
+    o.highlight = None;
+    // Nothing is highlighted until the mouse actually moves.
+    unsafe {
+      let _ = GetCursorPos(&mut o.last_cursor);
+    }
+    if let Err(e) = setup_search(o, search_rect) {
+      log!("search box failed: {e}");
+    }
     o.openness = if animate { 0.0 } else { 1.0 };
     apply(o, o.openness);
     if animate {
       start_animation(o, 1.0);
-    } else {
-      refresh_hover(o);
     }
     Ok(())
   });
@@ -659,7 +963,7 @@ pub fn show(include_minimized: bool, animate: bool) {
 }
 
 fn start_animation(o: &mut Overlay, to: f32) {
-  set_hover(o, None);
+  set_highlight(o, None);
   let distance = (to - o.openness).abs();
   o.animation = Some(Animation {
     from: o.openness,
@@ -692,10 +996,8 @@ pub fn tick() {
   let tick_start = Instant::now();
   let closed = with(|o| {
     let Some(a) = &mut o.animation else {
-      // Only hover effects or a relayout are moving; windows may have moved
-      // under the cursor.
+      // Only hover effects or a relayout are moving.
       apply(o, o.openness);
-      refresh_hover(o);
       return false;
     };
     // Position for the refresh this frame will be shown on.
@@ -740,9 +1042,6 @@ pub fn tick() {
     );
     let closed = a.to == 0.0;
     o.animation = None;
-    if !closed {
-      refresh_hover(o);
-    }
     closed
   });
   if closed {
@@ -760,7 +1059,7 @@ fn finish_close() {
   let (hwnd, slots) = with(|o| {
     o.animation = None;
     o.openness = 0.0;
-    o.hovered = None;
+    o.highlight = None;
     o.handing_off = false;
     (o.hwnd, std::mem::take(&mut o.slots))
   });
@@ -794,7 +1093,7 @@ fn finish_close() {
 fn hit_test(o: &Overlay, x: f32, y: f32) -> Option<usize> {
   o.slots.iter().rposition(|slot| {
     let r = slot_rect(o, slot, o.openness);
-    x >= r.left && x < r.left + r.width && y >= r.top && y < r.top + r.height
+    slot.visible && x >= r.left && x < r.left + r.width && y >= r.top && y < r.top + r.height
   })
 }
 
@@ -829,11 +1128,12 @@ fn replace_card(o: &mut Overlay, index: usize) {
   let Some(thumb) = register_thumbnail(o.hwnd, &slot.window) else {
     return;
   };
-  if let Content::Card(visual) = std::mem::replace(&mut slot.content, Content::Thumbnail(thumb))
+  if let Content::Card(card) = std::mem::replace(&mut slot.content, Content::Thumbnail(thumb))
     && let Some(scene) = &o.scene
   {
     unsafe {
-      let _ = scene.cards.RemoveVisual(&visual);
+      let _ = scene.cards.RemoveVisual(&card.frame);
+      let _ = scene.cards.RemoveVisual(&card.face);
     }
   }
   slot.from = from;
@@ -967,12 +1267,14 @@ fn slot_under_cursor(o: &Overlay) -> Option<usize> {
   hit_test(o, pt.x as f32, pt.y as f32)
 }
 
-/// Lifts the slot under the cursor, but only while the overlay is
-/// fully open and still.
-fn refresh_hover(o: &mut Overlay) {
+/// Highlights the slot under the cursor, or clears the highlight when it's
+/// over the backdrop. Only while the overlay is fully open and still.
+fn hover_from_cursor(o: &mut Overlay) {
   let settled = o.animation.is_none() && o.openness >= 1.0 && !o.handing_off;
-  let index = if settled { slot_under_cursor(o) } else { None };
-  set_hover(o, index);
+  if settled {
+    let index = slot_under_cursor(o);
+    set_highlight(o, index);
+  }
 }
 
 /// A value easing towards a target over time; retargeting starts from
@@ -1028,26 +1330,46 @@ impl Fade {
   }
 }
 
-/// Lifts the hovered slot.
-fn set_hover(o: &mut Overlay, index: Option<usize>) {
+/// Lifts the highlighted slot, and shows the search box as focused when
+/// nothing is highlighted.
+fn set_highlight(o: &mut Overlay, index: Option<usize>) {
   let hwnd = index.map(|i| o.slots[i].window.hwnd);
-  if hwnd == o.hovered {
+  if hwnd == o.highlight {
     return;
   }
-  o.hovered = hwnd;
+  let focus_moved = hwnd.is_none() != o.highlight.is_none();
+  o.highlight = hwnd;
   for (k, slot) in o.slots.iter_mut().enumerate() {
     let lift = if index == Some(k) { 1.0 } else { 0.0 };
     slot.lift.retarget(lift, o.animate, HOVER_FADE);
   }
+  if focus_moved {
+    draw_search(o);
+  }
   // Animated changes are picked up by tick(); apply instant ones now.
-  if !o.animate {
+  if !o.animate || focus_moved {
     apply(o, o.openness);
   }
 }
 
+fn highlighted_index(o: &Overlay) -> Option<usize> {
+  let hwnd = o.highlight?;
+  o.slots.iter().position(|s| s.window.hwnd == hwnd)
+}
+
 fn on_mouse_move() {
   let hwnd = with(|o| {
-    refresh_hover(o);
+    // Windows sends WM_MOUSEMOVE for things other than moves (e.g. the
+    // window appearing under the cursor); only real moves take over the
+    // highlight from the keyboard.
+    let mut pt = POINT::default();
+    unsafe {
+      let _ = GetCursorPos(&mut pt);
+    }
+    if pt != o.last_cursor {
+      o.last_cursor = pt;
+      hover_from_cursor(o);
+    }
     (!std::mem::replace(&mut o.tracking_leave, true)).then_some(o.hwnd)
   });
   // Ask for WM_MOUSELEAVE so the lift drops when the cursor moves onto
@@ -1153,31 +1475,320 @@ fn remove_slot(o: &mut Overlay, index: usize) {
       Content::Thumbnail(t) => {
         let _ = DwmUnregisterThumbnail(t);
       }
-      Content::Card(visual) => {
+      Content::Card(card) => {
         if let Some(scene) = &o.scene {
-          let _ = scene.cards.RemoveVisual(&visual);
+          let _ = scene.cards.RemoveVisual(&card.frame);
+          let _ = scene.cards.RemoveVisual(&card.face);
         }
       }
       Content::None => {}
     }
   }
-  if o.hovered == Some(slot.window.hwnd) {
-    o.hovered = None;
+  if o.highlight == Some(slot.window.hwnd) {
+    o.highlight = None;
+    draw_search(o);
   }
 }
 
-/// Lays the remaining windows out again and eases them into place.
+/// Redraws cards whose layout size changed. Cards are drawn at their slot
+/// size and only scaled while animating, so a card that grew (e.g. after
+/// filtering down to it) would otherwise end up stretched and blurry.
+fn redraw_resized_cards(o: &mut Overlay) {
+  let Some(scene) = &o.scene else { return };
+  let dpi = unsafe { GetDpiForWindow(o.hwnd) };
+  for slot in &mut o.slots {
+    let Content::Card(card) = &mut slot.content else {
+      continue;
+    };
+    let size = slot.to;
+    if (size.width - card.drawn_width).abs() < 0.5 {
+      continue;
+    }
+    let result = card_surfaces(scene, dpi, &slot.window, size).and_then(|(frame, face)| unsafe {
+      card.frame.SetContent(&frame)?;
+      card.face.SetContent(&face)
+    });
+    match result {
+      Ok(()) => card.drawn_width = size.width,
+      Err(e) => log!("redrawing card for {:?} failed: {e}", slot.window.title),
+    }
+  }
+}
+
+/// Lays the remaining matching windows out again and eases them into place.
+/// Filtered-out windows stay where they are while they fade.
 fn relayout(o: &mut Overlay) {
-  let rects: Vec<Rect> = o.slots.iter().map(|s| s.layout_rect).collect();
+  let visible: Vec<usize> = (0..o.slots.len()).filter(|&i| o.slots[i].visible).collect();
+  let rects: Vec<Rect> = visible.iter().map(|&i| o.slots[i].layout_rect).collect();
   let dests = layout::layout(&rects, o.area, o.gap);
   let progress = o.relayout.current();
-  for (slot, dest) in o.slots.iter_mut().zip(dests) {
+  for slot in &mut o.slots {
     slot.prev_to = RectF::lerp(slot.prev_to, slot.to, progress);
-    slot.to = RectF::from(dest);
+    slot.to = slot.prev_to;
   }
+  for (&i, dest) in visible.iter().zip(dests) {
+    o.slots[i].to = RectF::from(dest);
+  }
+  redraw_resized_cards(o);
   o.relayout = Fade::at(0.0);
   o.relayout.retarget(1.0, o.animate, RELAYOUT);
   apply(o, o.openness);
+}
+
+/// Shows only the windows matching the query, and redraws the search box.
+fn update_filter(o: &mut Overlay) {
+  let query = o.field.text();
+  let mut changed = false;
+  for slot in &mut o.slots {
+    let visible = search::matches(&query, &slot.window.title, &slot.window.process);
+    if visible != slot.visible {
+      slot.visible = visible;
+      slot
+        .shown
+        .retarget(if visible { 1.0 } else { 0.0 }, o.animate, RELAYOUT);
+      changed = true;
+    }
+  }
+  draw_search(o);
+  if changed {
+    relayout(o);
+  } else {
+    apply(o, o.openness);
+  }
+}
+
+/// Matching windows in layout order: rows top to bottom, each left to right.
+fn layout_order(o: &Overlay) -> Vec<usize> {
+  let centre = |i: usize| o.slots[i].to.top + o.slots[i].to.height / 2.0;
+  let same_row = o.gap as f32 / 2.0;
+  let mut order: Vec<usize> = (0..o.slots.len()).filter(|&i| o.slots[i].visible).collect();
+  // Slots in a row share a centre line, give or take rounding.
+  order.sort_by(|&a, &b| {
+    if (centre(a) - centre(b)).abs() < same_row {
+      o.slots[a].to.left.total_cmp(&o.slots[b].to.left)
+    } else {
+      centre(a).total_cmp(&centre(b))
+    }
+  });
+  order
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+  Left,
+  Right,
+  Up,
+  Down,
+}
+
+/// The nearest matching window from slot `from` in `direction`. Left and
+/// Right stay within the row; Up and Down go to the nearest row, then the
+/// horizontally closest window in it.
+fn neighbour(o: &Overlay, from: usize, direction: Direction) -> Option<usize> {
+  let centre = |i: usize| {
+    let r = o.slots[i].to;
+    (r.left + r.width / 2.0, r.top + r.height / 2.0)
+  };
+  let (fx, fy) = centre(from);
+  let same_row = o.gap as f32 / 2.0;
+  let candidates = (0..o.slots.len())
+    .filter(|&i| i != from && o.slots[i].visible)
+    .map(|i| {
+      let (x, y) = centre(i);
+      (i, x - fx, y - fy)
+    });
+  match direction {
+    Direction::Left | Direction::Right => {
+      let sign = if direction == Direction::Right {
+        1.0
+      } else {
+        -1.0
+      };
+      candidates
+        .filter(|&(_, dx, dy)| dy.abs() < same_row && dx * sign > 0.0)
+        .min_by(|a, b| (a.1 * sign).total_cmp(&(b.1 * sign)))
+        .map(|(i, ..)| i)
+    }
+    Direction::Up | Direction::Down => {
+      let sign = if direction == Direction::Down {
+        1.0
+      } else {
+        -1.0
+      };
+      let ahead: Vec<_> = candidates
+        .filter(|&(_, _, dy)| dy * sign >= same_row)
+        .collect();
+      let nearest_row = ahead.iter().map(|c| c.2 * sign).reduce(f32::min)?;
+      ahead
+        .into_iter()
+        .filter(|c| c.2 * sign - nearest_row < same_row)
+        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map(|(i, ..)| i)
+    }
+  }
+}
+
+/// Moves the keyboard highlight: from the search box, Down enters the grid;
+/// within it, the arrows move between windows and Up from the top row
+/// returns to the box.
+fn move_highlight(o: &mut Overlay, direction: Direction) {
+  let next = match highlighted_index(o) {
+    None if direction == Direction::Down => layout_order(o).first().copied(),
+    None => return,
+    Some(from) => match neighbour(o, from, direction) {
+      Some(next) => Some(next),
+      None if direction == Direction::Up => None,
+      None => return,
+    },
+  };
+  set_highlight(o, next);
+}
+
+/// Tab and Shift+Tab: the next or previous window in layout order,
+/// wrapping. Does nothing while the search box has focus.
+fn cycle_highlight(o: &mut Overlay, backwards: bool) {
+  let Some(current) = highlighted_index(o) else {
+    return;
+  };
+  let order = layout_order(o);
+  let Some(pos) = order.iter().position(|&i| i == current) else {
+    return;
+  };
+  let n = order.len();
+  let next = if backwards {
+    order[(pos + n - 1) % n]
+  } else {
+    order[(pos + 1) % n]
+  };
+  set_highlight(o, Some(next));
+}
+
+/// A character typed while open. With the search box focused it edits the
+/// text; with a window highlighted, only `/` does anything, returning focus
+/// to the box.
+fn on_char(unit: u16) {
+  with(|o| {
+    let closing = o.animation.as_ref().is_some_and(|a| a.to < 0.5);
+    if o.handing_off || closing {
+      return;
+    }
+    if o.highlight.is_some() {
+      if unit == u16::from(b'/') {
+        set_highlight(o, None);
+      }
+      return;
+    }
+    // AltGr arrives as Ctrl+Alt and does type characters.
+    let ctrl = key_down(VK_CONTROL) && !key_down(VK_MENU);
+    match unit {
+      0x08 => o.field.backspace(false),
+      // Ctrl+Backspace.
+      0x7F => o.field.backspace(true),
+      0xD800..=0xDBFF => {
+        o.high_surrogate = Some(unit);
+        return;
+      }
+      0xDC00..=0xDFFF => {
+        let Some(high) = o.high_surrogate.take() else {
+          return;
+        };
+        o.field.insert(&[high, unit]);
+      }
+      // Other control characters: Enter, Esc and Tab are handled on key
+      // down, and Ctrl+letter shortcuts arrive here as 0x01..0x1A.
+      u if u < 0x20 || ctrl => return,
+      u => o.field.insert(&[u]),
+    }
+    update_filter(o);
+  });
+}
+
+fn key_down(key: VIRTUAL_KEY) -> bool {
+  unsafe { GetKeyState(key.0 as i32) < 0 }
+}
+
+/// Keys that aren't text: editing and caret keys in the search box, and
+/// navigation, Enter and Esc. Returns false for keys it doesn't handle.
+fn on_key(key: VIRTUAL_KEY) -> bool {
+  let ctrl = key_down(VK_CONTROL);
+  let shift = key_down(VK_SHIFT);
+  let action = with(|o| {
+    let closing = o.animation.as_ref().is_some_and(|a| a.to < 0.5);
+    if o.handing_off || closing {
+      return Some(KeyAction::None);
+    }
+    if key == VK_ESCAPE {
+      // From a window, close outright; from the box, clear it first.
+      if o.highlight.is_none() && !o.field.is_empty() {
+        o.field.clear();
+        update_filter(o);
+        return Some(KeyAction::None);
+      }
+      return Some(KeyAction::Close);
+    }
+    if key == VK_RETURN {
+      return Some(highlighted_index(o).map_or(KeyAction::None, KeyAction::Activate));
+    }
+    if key == VK_TAB {
+      cycle_highlight(o, shift);
+      return Some(KeyAction::None);
+    }
+    let direction = match key {
+      VK_LEFT => Some(Direction::Left),
+      VK_RIGHT => Some(Direction::Right),
+      VK_UP => Some(Direction::Up),
+      VK_DOWN => Some(Direction::Down),
+      _ => None,
+    };
+    if o.highlight.is_some() {
+      if let Some(direction) = direction {
+        move_highlight(o, direction);
+      }
+      return direction.map(|_| KeyAction::None);
+    }
+    // The search box has focus.
+    let motion = match key {
+      VK_LEFT if ctrl => Motion::WordLeft,
+      VK_LEFT => Motion::Left,
+      VK_RIGHT if ctrl => Motion::WordRight,
+      VK_RIGHT => Motion::Right,
+      VK_HOME => Motion::Home,
+      VK_END => Motion::End,
+      VK_DOWN => {
+        move_highlight(o, Direction::Down);
+        return Some(KeyAction::None);
+      }
+      VK_DELETE => {
+        o.field.delete(ctrl);
+        update_filter(o);
+        return Some(KeyAction::None);
+      }
+      VK_A if ctrl => {
+        o.field.select_all();
+        draw_search(o);
+        apply(o, o.openness);
+        return Some(KeyAction::None);
+      }
+      _ => return None,
+    };
+    o.field.move_caret(motion, shift);
+    draw_search(o);
+    apply(o, o.openness);
+    Some(KeyAction::None)
+  });
+  match action {
+    Some(KeyAction::Close) => close(),
+    Some(KeyAction::Activate(index)) => activate(index),
+    Some(KeyAction::None) => {}
+    None => return false,
+  }
+  true
+}
+
+enum KeyAction {
+  None,
+  Close,
+  Activate(usize),
 }
 
 fn on_middle_click(lparam: LPARAM) {
@@ -1205,8 +1816,9 @@ fn update_cursor() {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
   match msg {
-    WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
-      close();
+    WM_KEYDOWN if on_key(VIRTUAL_KEY(wparam.0 as u16)) => LRESULT(0),
+    WM_CHAR => {
+      on_char(wparam.0 as u16);
       LRESULT(0)
     }
     WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
@@ -1220,7 +1832,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     WM_MOUSELEAVE => {
       with(|o| {
         o.tracking_leave = false;
-        set_hover(o, None);
+        set_highlight(o, None);
       });
       LRESULT(0)
     }

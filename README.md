@@ -13,6 +13,7 @@ Features
 - Blurred, dimmed wallpaper backdrop; the taskbar stays visible.
 - Minimized windows shown as icon cards, restored when clicked.
 - Middle-click to close a window.
+- Type to filter windows by title or app name.
 
 Running
 -------
@@ -32,7 +33,13 @@ Usage
 | Hotkey (default `Win+Shift+O`) | Open or close the overview       |
 | Click a window                 | Switch to it                     |
 | Middle-click a window          | Close it                         |
-| Esc, right-click or background | Close the overview               |
+| Type                           | Filter windows by title or app   |
+| Down, then arrow keys          | Pick a window with the keyboard  |
+| Tab / Shift+Tab                | Next / previous window           |
+| `/`                            | Back to the search box           |
+| Enter                          | Switch to the picked window      |
+| Esc                            | Clear the filter, or close       |
+| Right-click or background      | Close the overview               |
 
 Configuration
 -------------

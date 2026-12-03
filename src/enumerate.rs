@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -57,6 +58,8 @@ impl From<RECT> for Rect {
 pub struct WindowInfo {
   pub hwnd: HWND,
   pub title: String,
+  /// Executable name without `.exe`, or empty if it can't be read.
+  pub process: String,
   /// Screen rect of the visible frame. For minimized windows, the restored
   /// position.
   pub rect: Rect,
@@ -106,6 +109,16 @@ fn title(hwnd: HWND) -> String {
   let mut buf = [0u16; 512];
   let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
   String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn process_name(hwnd: HWND) -> String {
+  crate::icon::exe_path(hwnd)
+    .and_then(|path| {
+      Path::new(&path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+    })
+    .unwrap_or_default()
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
@@ -233,6 +246,7 @@ fn inspect(hwnd: HWND, ctx: &Ctx) -> Result<WindowInfo, &'static str> {
     Ok(WindowInfo {
       hwnd,
       title: title(hwnd),
+      process: process_name(hwnd),
       rect,
       icon: icon(hwnd),
       minimized,
@@ -271,9 +285,10 @@ pub fn enumerate(include_minimized: bool) -> Vec<WindowInfo> {
   );
   for w in &ctx.windows {
     crate::log!(
-      "  {:08X} {:?} {}x{} at ({}, {}){}{}{}",
+      "  {:08X} {:?} ({}) {}x{} at ({}, {}){}{}{}",
       w.hwnd.0 as usize,
       w.title,
+      w.process,
       w.rect.width(),
       w.rect.height(),
       w.rect.left,

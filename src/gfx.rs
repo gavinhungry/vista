@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
   DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::core::{Interface, Result, w};
+use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
 
 pub struct Gfx {
@@ -155,9 +155,14 @@ impl Gfx {
 
   /// Centred, single-line text that ends in an ellipsis when too long.
   pub fn text_format(&self, size: f32) -> Result<IDWriteTextFormat> {
+    self.text_format_in(w!("Segoe UI"), size)
+  }
+
+  /// As `text_format`, in the given font family.
+  pub fn text_format_in(&self, family: PCWSTR, size: f32) -> Result<IDWriteTextFormat> {
     unsafe {
       let format = self.dwrite.CreateTextFormat(
-        w!("Segoe UI"),
+        family,
         None,
         DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_FONT_STYLE_NORMAL,

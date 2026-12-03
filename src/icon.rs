@@ -82,7 +82,7 @@ fn app_id(hwnd: HWND) -> Option<String> {
   }
 }
 
-fn exe_path(hwnd: HWND) -> Option<String> {
+pub fn exe_path(hwnd: HWND) -> Option<String> {
   unsafe {
     let mut pid = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));

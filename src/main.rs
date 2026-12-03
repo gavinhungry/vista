@@ -8,6 +8,7 @@ mod icon;
 mod layout;
 mod log;
 mod overlay;
+mod search;
 mod timing;
 mod wallpaper;
 
