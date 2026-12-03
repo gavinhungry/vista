@@ -7,7 +7,8 @@ use windows::core::BOOL;
 
 use crate::hotkey::Hotkey;
 
-const DEFAULT_CONFIG: &str = r#"# Global hotkey. Modifiers: win, shift, ctrl, alt. Default: "win+shift+o"
+const DEFAULT_CONFIG: &str = r#"# Global hotkey. Modifiers: win, shift, ctrl, alt; required unless the key is
+# F13-F24. Default: "win+shift+o"
 hotkey = "win+shift+o"
 # Show minimized windows in the overview. Default: true
 include_minimized = true

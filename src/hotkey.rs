@@ -137,10 +137,11 @@ impl FromStr for Hotkey {
       }
       *flag = true;
     }
-    if mods.is_empty() {
-      return Err("hotkey needs at least one modifier".into());
-    }
     hk.vk = key_from_name(key).ok_or_else(|| format!("unknown key {key:?}"))?;
+    // F13-F24 are rarely used, so they're safe to take over without a modifier.
+    if mods.is_empty() && !(0x7C..=0x87).contains(&hk.vk) {
+      return Err("hotkey needs a modifier unless the key is F13-F24".into());
+    }
     Ok(hk)
   }
 }
@@ -158,5 +159,33 @@ impl fmt::Display for Hotkey {
       }
     }
     f.write_str(&key_name(self.vk))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn bare_f13_to_f24() {
+    for (s, shown) in [("F13", "F13"), ("f24", "F24")] {
+      let hk: Hotkey = s.parse().unwrap();
+      assert!(!hk.win && !hk.ctrl && !hk.alt && !hk.shift);
+      assert_eq!(hk.to_string(), shown);
+    }
+  }
+
+  #[test]
+  fn other_bare_keys_rejected() {
+    for s in ["F12", "F1", "a", "space"] {
+      assert!(s.parse::<Hotkey>().is_err(), "{s} should be rejected");
+    }
+  }
+
+  #[test]
+  fn modifiers_with_f13() {
+    let hk: Hotkey = "ctrl+F13".parse().unwrap();
+    assert!(hk.ctrl);
+    assert_eq!(hk.to_string(), "Ctrl+F13");
   }
 }

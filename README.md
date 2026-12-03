@@ -42,12 +42,14 @@ changes.
 
 | Option              | Default         | Description                                            |
 | ------------------- | --------------- | ------------------------------------------------------ |
-| `hotkey`            | `"win+shift+o"` | Global hotkey; needs a modifier (win/shift/ctrl/alt)   |
+| `hotkey`            | `"win+shift+o"` | Global hotkey (see below)                              |
 | `include_minimized` | `true`          | Show minimized windows                                 |
 | `animations`        | `"system"`      | `"system"` follows Windows' setting, or `"on"`/`"off"` |
 
-Hotkey keys can be letters, digits, `F1`-`F24`, or names like `space`, `tab`,
-`esc`, `home`, `pageup` and `left`.
+Hotkeys are modifiers (`win`, `shift`, `ctrl`, `alt`) joined with `+` to a key,
+e.g. `"ctrl+alt+space"`. Keys can be letters, digits, `F1`-`F24`, or names like
+`space`, `tab`, `esc`, `home`, `pageup` and `left`. At least one modifier is
+required, except for `F13`-`F24`, which can be used on their own (`"F13"`).
 
 Development
 -----------
