@@ -64,14 +64,15 @@ Stop vista (`taskkill /IM vista.exe /F`) before rebuilding.
 
 ### From WSL
 
-`build.sh` runs the Windows toolchain from WSL. Output goes to
+`dev.sh` runs the Windows toolchain from WSL. Output goes to
 `%USERPROFILE%\.cargo-target\vista` (override with `CARGO_TARGET_DIR`).
 
 ```
-./build.sh build [cargo args]   stop any running copy, then build
-./build.sh run [cargo args]     stop, build, then launch
-./build.sh check                clippy and tests
-./build.sh cargo <args>         any other cargo command
+./dev.sh build [cargo args]   stop any running copy, build, then print the exe path
+./dev.sh start [cargo args]   stop, build, then launch
+./dev.sh stop                 stop any running copy
+./dev.sh check                clippy and tests
+./dev.sh cargo <args>         any other cargo command
 ```
 
 ### Toolchain

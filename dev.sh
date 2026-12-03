@@ -7,10 +7,12 @@ cd "$(dirname "$0")"
 
 usage() {
   cat << 'EOF'
-Usage: ./build.sh <command> [args]
+Usage: ./dev.sh <command> [args]
 
-  build [cargo args]  stop any running copy, then build (e.g. --release)
-  run [cargo args]    stop any running copy, build, then launch (unelevated)
+  build [cargo args]  stop any running copy, build, then print the exe path
+                      (e.g. --release)
+  start [cargo args]  stop any running copy, build, then launch (unelevated)
+  stop                stop any running copy
   check               clippy and tests
   cargo <args>        run any other cargo command
 
@@ -53,17 +55,25 @@ profile() {
   echo debug
 }
 
+exe_path() {
+  echo "$CARGO_TARGET_DIR\\$(profile "$@")\\vista.exe"
+}
+
 command=${1:-help}
 shift || true
 case $command in
   build)
     stop_running
     cargo.exe build "$@"
+    exe_path "$@"
     ;;
-  run)
+  start)
     stop_running
     cargo.exe build "$@"
-    cmd.exe /c start "" "$CARGO_TARGET_DIR\\$(profile "$@")\\vista.exe" < /dev/null > /dev/null 2>&1
+    powershell.exe -NoProfile -Command "Start-Process -FilePath '$(exe_path "$@")'" < /dev/null > /dev/null 2>&1
+    ;;
+  stop)
+    stop_running
     ;;
   check)
     cargo.exe clippy --all-targets -- -D warnings
