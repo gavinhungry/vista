@@ -191,6 +191,7 @@ fn main() {
     return;
   };
 
+  #[cfg(feature = "log")]
   log::init();
   log!(
     "vista {} starting ({})",

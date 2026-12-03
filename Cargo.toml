@@ -3,6 +3,10 @@ name = "vista"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["log"]
+log = []
+
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"

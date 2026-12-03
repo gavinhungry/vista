@@ -73,6 +73,7 @@ Stop vista (`taskkill /IM vista.exe /F`) before rebuilding.
 ./dev.sh build [cargo args]   stop any running copy, build, then print the exe path
 ./dev.sh start [cargo args]   stop, build, then launch
 ./dev.sh stop                 stop any running copy
+./dev.sh dist                 release builds without logging, to dist/vista-{x64,arm64}.exe
 ./dev.sh check                clippy and tests
 ./dev.sh cargo <args>         any other cargo command
 ```
@@ -83,10 +84,20 @@ From PowerShell:
 
 ```
 winget install Rustlang.Rustup
-winget install Microsoft.VisualStudio.2022.BuildTools `
-  --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+$override = @(
+  "--quiet --wait"
+  "--add Microsoft.VisualStudio.Workload.VCTools"
+  "--add Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+  "--includeRecommended"
+) -join " "
+winget install Microsoft.VisualStudio.BuildTools --override $override
 rustup default stable-x86_64-pc-windows-msvc
+rustup target add aarch64-pc-windows-msvc
 ```
+
+The ARM64 component and target are only needed for `./dev.sh dist`. On an
+existing Build Tools install, add the "MSVC ARM64/ARM64EC build tools" component
+in the Visual Studio Installer.
 
 License
 -------

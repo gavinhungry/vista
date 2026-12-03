@@ -13,6 +13,8 @@ Usage: ./dev.sh <command> [args]
                       (e.g. --release)
   start [cargo args]  stop any running copy, build, then launch (unelevated)
   stop                stop any running copy
+  dist                release builds without logging, to
+                      dist/vista-{x64,arm64}.exe
   check               clippy and tests
   cargo <args>        run any other cargo command
 
@@ -59,6 +61,28 @@ exe_path() {
   echo "$CARGO_TARGET_DIR\\$(profile "$@")\\vista.exe"
 }
 
+# dist builds go to their own target dir so they don't keep invalidating the
+# normal (logging) release build.
+dist_dir="$CARGO_TARGET_DIR-dist"
+dist_targets=(x64:x86_64-pc-windows-msvc arm64:aarch64-pc-windows-msvc)
+
+dist() {
+  local installed entry
+  installed=$(rustup.exe target list --installed | tr -d '\r')
+  for entry in "${dist_targets[@]}"; do
+    if ! grep -qx "${entry#*:}" <<< "$installed"; then
+      echo "Missing Rust target; run: rustup target add ${entry#*:}" >&2
+      exit 1
+    fi
+  done
+  mkdir -p dist
+  for entry in "${dist_targets[@]}"; do
+    CARGO_TARGET_DIR="$dist_dir" cargo.exe build --release --no-default-features --target "${entry#*:}"
+    cp "$(wslpath -u "$dist_dir\\${entry#*:}\\release\\vista.exe")" "dist/vista-${entry%%:*}.exe"
+    echo "dist/vista-${entry%%:*}.exe"
+  done
+}
+
 command=${1:-help}
 shift || true
 case $command in
@@ -74,6 +98,9 @@ case $command in
     ;;
   stop)
     stop_running
+    ;;
+  dist)
+    dist
     ;;
   check)
     cargo.exe clippy --all-targets -- -D warnings
