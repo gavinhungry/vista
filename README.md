@@ -1,0 +1,90 @@
+vista
+=====
+
+GNOME-style Activities Overview for Windows 11. Press a hotkey and every
+window on your primary monitor slides into a zoomed-out grid over a blurred
+copy of your wallpaper.
+
+Features
+--------
+
+- Live window previews that keep updating while the overview is open.
+- Smooth animation from each window's real position into a natural layout.
+- Blurred, dimmed wallpaper backdrop; the taskbar stays visible.
+- Minimized windows shown as icon cards, restored when clicked.
+- Middle-click to close a window.
+
+Running
+-------
+
+Run `vista.exe`. It runs in the background with no window or tray icon; stop
+it from Task Manager.
+
+Run it as administrator to restore or close elevated windows (e.g. an
+elevated terminal). If you trigger the hotkey from a key remapper like
+PowerToys or AutoHotkey, run that as administrator too.
+
+Usage
+-----
+
+| Action                         | Result                           |
+| ------------------------------ | -------------------------------- |
+| Hotkey (default `Win+Shift+O`) | Open or close the overview       |
+| Click a window                 | Switch to it                     |
+| Middle-click a window          | Close it                         |
+| Esc, right-click or background | Close the overview               |
+
+Configuration
+-------------
+
+`%APPDATA%\Vista\config.toml`, created on first run. Restart vista to apply
+changes.
+
+| Option              | Default         | Description                                            |
+| ------------------- | --------------- | ------------------------------------------------------ |
+| `hotkey`            | `"win+shift+o"` | Global hotkey; needs a modifier (win/shift/ctrl/alt)   |
+| `include_minimized` | `true`          | Show minimized windows                                 |
+| `animations`        | `"system"`      | `"system"` follows Windows' setting, or `"on"`/`"off"` |
+
+Hotkey keys can be letters, digits, `F1`-`F24`, or names like `space`, `tab`,
+`esc`, `home`, `pageup` and `left`.
+
+Development
+-----------
+
+### From Windows
+
+```
+cargo build --release
+cargo clippy --all-targets
+cargo test
+```
+
+Stop vista (`taskkill /IM vista.exe /F`) before rebuilding.
+
+### From WSL
+
+`build.sh` runs the Windows toolchain from WSL. Output goes to
+`%USERPROFILE%\.cargo-target\vista` (override with `CARGO_TARGET_DIR`).
+
+```
+./build.sh build [cargo args]   stop any running copy, then build
+./build.sh run [cargo args]     stop, build, then launch
+./build.sh check                clippy and tests
+./build.sh cargo <args>         any other cargo command
+```
+
+### Toolchain
+
+From PowerShell:
+
+```
+winget install Rustlang.Rustup
+winget install Microsoft.VisualStudio.2022.BuildTools `
+  --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+rustup default stable-x86_64-pc-windows-msvc
+```
+
+License
+-------
+This software is released under the terms of the **MIT license**. See `LICENSE`.

@@ -1,0 +1,1251 @@
+//! Full-screen overlay: live DWM thumbnails of each window, or icon cards
+//! for minimized ones, over a blurred copy of the wallpaper. Drawn with
+//! DirectComposition; DWM composites the thumbnails above it.
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+use windows::Win32::Graphics::Direct2D::{
+  D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR, ID2D1DeviceContext,
+};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual3};
+use windows::Win32::Graphics::DirectWrite::{DWRITE_MEASURING_MODE_NATURAL, IDWriteTextFormat};
+use windows::Win32::Graphics::Dwm::{
+  DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_RECTSOURCE,
+  DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+  DwmUpdateThumbnailProperties,
+};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+  INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+  SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_MENU,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+  CHILDID_SELF, CreateWindowExW, DefWindowProcW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+  EVENT_OBJECT_SHOW, GA_ROOTOWNER, GetAncestor, GetCursorPos, GetSystemMetrics, GetWindowRect,
+  GetWindowThreadProcessId, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible,
+  LoadCursorW, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+  SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SetCursor,
+  SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
+  WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR,
+  WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Result, w};
+use windows_numerics::Matrix4x4;
+
+use crate::enumerate::{self, Rect, WindowInfo};
+use crate::gfx::{self, Gfx};
+use crate::icon;
+use crate::layout;
+use crate::log;
+use crate::timing::{self, Timing};
+use crate::wallpaper::{self, Backdrop};
+
+/// Corner radius of minimized-window cards, at 96 DPI.
+const CARD_RADIUS: i32 = 8;
+/// How long the hover effect takes to fade fully in or out.
+const HOVER_FADE: Duration = Duration::from_millis(150);
+/// How far the hovered window grows at each end of its longer side, at 96
+/// DPI.
+const HOVER_LIFT: i32 = 8;
+
+/// How long the remaining windows take to settle after one closes.
+const RELAYOUT: Duration = Duration::from_millis(200);
+
+/// From Win32_UI_Controls, which is otherwise unneeded.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+const DURATION: Duration = Duration::from_millis(250);
+/// Size of a minimized window's card when it starts animating in, relative
+/// to its slot.
+const CARD_START_SCALE: f32 = 0.3;
+
+#[derive(Debug, Clone, Copy)]
+struct RectF {
+  left: f32,
+  top: f32,
+  width: f32,
+  height: f32,
+}
+
+impl RectF {
+  fn lerp(a: RectF, b: RectF, t: f32) -> RectF {
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    RectF {
+      left: l(a.left, b.left),
+      top: l(a.top, b.top),
+      width: l(a.width, b.width),
+      height: l(a.height, b.height),
+    }
+  }
+
+  /// Scaled uniformly about its centre so that its longer side grows by
+  /// `px` at each end.
+  fn grown(self, px: f32) -> RectF {
+    let s = 1.0 + 2.0 * px / self.width.max(self.height).max(1.0);
+    let (dw, dh) = (self.width * (s - 1.0), self.height * (s - 1.0));
+    RectF {
+      left: self.left - dw / 2.0,
+      top: self.top - dh / 2.0,
+      width: self.width + dw,
+      height: self.height + dh,
+    }
+  }
+
+  fn to_rect(self) -> RECT {
+    RECT {
+      left: self.left.round() as i32,
+      top: self.top.round() as i32,
+      right: (self.left + self.width).round() as i32,
+      bottom: (self.top + self.height).round() as i32,
+    }
+  }
+}
+
+impl From<Rect> for RectF {
+  fn from(r: Rect) -> Self {
+    RectF {
+      left: r.left as f32,
+      top: r.top as f32,
+      width: r.width() as f32,
+      height: r.height() as f32,
+    }
+  }
+}
+
+enum Content {
+  Thumbnail(isize),
+  Card(IDCompositionVisual3),
+  /// Thumbnail registration failed; nothing to show.
+  None,
+}
+
+struct Slot {
+  window: WindowInfo,
+  /// The window's own rect in client coordinates, as given to the layout.
+  layout_rect: Rect,
+  /// Closed position, in overlay client coordinates.
+  from: RectF,
+  /// Position in the overview, and where it was before the last relayout.
+  to: RectF,
+  prev_to: RectF,
+  content: Content,
+  /// Width a card was drawn at, to scale it to its current size.
+  drawn_width: f32,
+  /// Hover effect, 0..1: grown when hovered.
+  lift: Fade,
+  /// Set while waiting for the window to close after a middle-click.
+  watch: Option<HWINEVENTHOOK>,
+}
+
+struct Animation {
+  from: f32,
+  to: f32,
+  /// Start time in `timing::now()` seconds, set by the first tick so that
+  /// time spent showing the window doesn't eat into the animation.
+  start: Option<f64>,
+  duration: f64,
+  stats: Stats,
+}
+
+/// Per-animation diagnostics, logged when it ends.
+#[derive(Default)]
+struct Stats {
+  ticks: u32,
+  busy: Duration,
+  /// Refreshes that passed between consecutive ticks without one of ours.
+  skipped: u64,
+  last_refresh: Option<u64>,
+  first: Option<Timing>,
+}
+
+/// GPU resources; rebuilt together if the device is lost.
+struct Scene {
+  gfx: Gfx,
+  _target: IDCompositionTarget,
+  sharp: IDCompositionVisual3,
+  blurred: IDCompositionVisual3,
+  cards: IDCompositionVisual3,
+  backdrop: Option<Backdrop>,
+}
+
+struct Overlay {
+  hwnd: HWND,
+  scene: Option<Scene>,
+  slots: Vec<Slot>,
+  /// 0 = closed (windows at their real positions), 1 = fully open.
+  openness: f32,
+  animation: Option<Animation>,
+  animate: bool,
+  /// Set once a clicked window has been given the foreground, so losing it
+  /// doesn't cut the closing animation short.
+  handing_off: bool,
+  /// Window to give the foreground once the overlay has closed.
+  pending_focus: Option<HWND>,
+  /// Window whose slot is hovered, and so lifted.
+  hovered: Option<HWND>,
+  /// Whether a WM_MOUSELEAVE has been requested.
+  tracking_leave: bool,
+  /// Layout area and gap, kept to re-lay out after a window closes.
+  area: Rect,
+  gap: i32,
+  /// Progress, 0..1, from each slot's `prev_to` to its `to`.
+  relayout: Fade,
+}
+
+thread_local! {
+  static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> R {
+  OVERLAY.with_borrow_mut(|o| f(o.as_mut().expect("overlay created")))
+}
+
+fn scale(dpi: u32, px: i32) -> i32 {
+  px * dpi as i32 / 96
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+  1.0 - (1.0 - t).powi(3)
+}
+
+pub fn create() -> Result<()> {
+  unsafe {
+    let instance = GetModuleHandleW(None)?;
+    let class = w!("vista.overlay");
+    let wc = WNDCLASSW {
+      lpfnWndProc: Some(wndproc),
+      hInstance: instance.into(),
+      lpszClassName: class,
+      hCursor: LoadCursorW(None, IDC_ARROW)?,
+      ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 {
+      return Err(windows::core::Error::from_thread());
+    }
+    let hwnd = CreateWindowExW(
+      WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+      class,
+      w!("Vista overview"),
+      WS_POPUP,
+      0,
+      0,
+      0,
+      0,
+      None,
+      None,
+      Some(instance.into()),
+      None,
+    )?;
+    OVERLAY.set(Some(Overlay {
+      hwnd,
+      scene: None,
+      slots: Vec::new(),
+      openness: 0.0,
+      animation: None,
+      animate: true,
+      handing_off: false,
+      pending_focus: None,
+      hovered: None,
+      tracking_leave: false,
+      area: Rect::default(),
+      gap: 0,
+      relayout: Fade::at(1.0),
+    }));
+  }
+  Ok(())
+}
+
+fn build_scene(hwnd: HWND) -> Result<Scene> {
+  let gfx = Gfx::new()?;
+  let target = gfx.target(hwnd)?;
+  let root = gfx.visual()?;
+  let sharp = gfx.visual()?;
+  let blurred = gfx.visual()?;
+  let cards = gfx.visual()?;
+  unsafe {
+    root.AddVisual(&sharp, true, None)?;
+    root.AddVisual(&blurred, true, &sharp)?;
+    root.AddVisual(&cards, true, &blurred)?;
+    target.SetRoot(&root)?;
+  }
+  Ok(Scene {
+    gfx,
+    _target: target,
+    sharp,
+    blurred,
+    cards,
+    backdrop: None,
+  })
+}
+
+/// Returns a working scene, rebuilding it if the GPU device was lost.
+fn ensure_scene(o: &mut Overlay) -> Result<&mut Scene> {
+  if o.scene.as_ref().is_some_and(|s| !s.gfx.is_valid()) {
+    log!("GPU device lost, rebuilding");
+    // The old target must go before a new one is created for the window.
+    o.scene = None;
+  }
+  if o.scene.is_none() {
+    o.scene = Some(build_scene(o.hwnd)?);
+  }
+  Ok(o.scene.as_mut().unwrap())
+}
+
+fn update_backdrop(scene: &mut Scene, monitor: Rect, dpi: u32) -> Result<()> {
+  let virtual_screen = unsafe {
+    let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    Rect {
+      left,
+      top,
+      right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+      bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+    }
+  };
+  let source = wallpaper::current(monitor, virtual_screen, dpi);
+  if scene.backdrop.as_ref().is_some_and(|b| b.source == source) {
+    return Ok(());
+  }
+  let backdrop = wallpaper::render(&scene.gfx, source)?;
+  unsafe {
+    scene.sharp.SetContent(&backdrop.sharp)?;
+    scene.blurred.SetContent(&backdrop.blurred)?;
+  }
+  scene.backdrop = Some(backdrop);
+  Ok(())
+}
+
+/// Renders the backdrop ahead of time so the next show doesn't wait for it.
+/// Does nothing while the overlay is up; the next show checks anyway.
+pub fn prepare_backdrop() {
+  if is_visible() {
+    return;
+  }
+  let monitor = enumerate::primary_monitor().rect;
+  let result = with(|o| {
+    let dpi = unsafe { GetDpiForWindow(o.hwnd) };
+    let scene = ensure_scene(o)?;
+    update_backdrop(scene, monitor, dpi)
+  });
+  if let Err(e) = result {
+    log!("preparing backdrop failed: {e}");
+  }
+}
+
+pub fn is_visible() -> bool {
+  unsafe { IsWindowVisible(with(|o| o.hwnd)).as_bool() }
+}
+
+/// Open, or opening.
+pub fn is_open() -> bool {
+  is_visible() && with(|o| o.animation.as_ref().is_none_or(|a| a.to > 0.5))
+}
+
+pub fn is_animating() -> bool {
+  with(|o| o.animation.is_some() || !o.relayout.done() || o.slots.iter().any(|s| !s.lift.done()))
+}
+
+/// Region of the window to show: its visible frame, excluding the invisible
+/// resize borders, relative to the window's top-left corner.
+fn source_rect(window: &WindowInfo) -> Option<RECT> {
+  let mut wr = RECT::default();
+  unsafe { GetWindowRect(window.hwnd, &mut wr).ok()? };
+  Some(RECT {
+    left: window.rect.left - wr.left,
+    top: window.rect.top - wr.top,
+    right: window.rect.right - wr.left,
+    bottom: window.rect.bottom - wr.top,
+  })
+}
+
+fn register_thumbnail(overlay: HWND, window: &WindowInfo) -> Option<isize> {
+  unsafe {
+    let thumb = match DwmRegisterThumbnail(overlay, window.hwnd) {
+      Ok(t) => t,
+      Err(e) => {
+        log!("DwmRegisterThumbnail({:?}) failed: {e}", window.title);
+        return None;
+      }
+    };
+    let mut props = DWM_THUMBNAIL_PROPERTIES {
+      dwFlags: DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY,
+      opacity: 255,
+      fVisible: true.into(),
+      fSourceClientAreaOnly: false.into(),
+      ..Default::default()
+    };
+    if let Some(src) = source_rect(window) {
+      props.dwFlags |= DWM_TNP_RECTSOURCE;
+      props.rcSource = src;
+    }
+    if let Err(e) = DwmUpdateThumbnailProperties(thumb, &props) {
+      log!(
+        "DwmUpdateThumbnailProperties({:?}) failed: {e}",
+        window.title
+      );
+    }
+    Some(thumb)
+  }
+}
+
+fn card_icon_size(dpi: u32, card: RectF) -> i32 {
+  scale(dpi, 64)
+    .min(card.height as i32 / 3)
+    .min(card.width as i32 / 2)
+    .max(1)
+}
+
+fn draw_card(
+  gfx: &Gfx,
+  dc: &ID2D1DeviceContext,
+  dpi: u32,
+  window: &WindowInfo,
+  size: RectF,
+  text_format: &IDWriteTextFormat,
+) -> Result<()> {
+  let (w, h) = (size.width, size.height);
+  let d = |px: i32| scale(dpi, px) as f32;
+  unsafe {
+    dc.Clear(None);
+    let fill = dc.CreateSolidColorBrush(&gfx::color(48, 48, 54, 1.0), None)?;
+    let border = dc.CreateSolidColorBrush(&gfx::color(72, 72, 80, 1.0), None)?;
+    let text = dc.CreateSolidColorBrush(&gfx::color(230, 230, 235, 1.0), None)?;
+    let stroke = d(1).max(1.0);
+    let card = D2D1_ROUNDED_RECT {
+      rect: gfx::rect_f(
+        stroke / 2.0,
+        stroke / 2.0,
+        w - stroke / 2.0,
+        h - stroke / 2.0,
+      ),
+      radiusX: d(CARD_RADIUS),
+      radiusY: d(CARD_RADIUS),
+    };
+    dc.FillRoundedRectangle(&card, &fill);
+    dc.DrawRoundedRectangle(&card, &border, stroke, None);
+
+    let text_h = d(24);
+    let gap = d(8);
+    let icon_size = card_icon_size(dpi, size);
+    let top = ((h - (icon_size as f32 + gap + text_h)) / 2.0).round();
+    if let Some(icon) = icon::load(window.hwnd, window.icon, icon_size) {
+      let bitmap = gfx.bitmap_from_pixels(icon.size, icon.size, &icon.pixels)?;
+      let left = ((w - icon.size as f32) / 2.0).round();
+      dc.DrawBitmap(
+        &bitmap,
+        Some(&gfx::rect_f(
+          left,
+          top,
+          left + icon.size as f32,
+          top + icon.size as f32,
+        )),
+        1.0,
+        D2D1_INTERPOLATION_MODE_LINEAR,
+        None,
+        None,
+      );
+    }
+
+    let title: Vec<u16> = window.title.encode_utf16().collect();
+    let text_top = top + icon_size as f32 + gap;
+    dc.DrawText(
+      &title,
+      text_format,
+      &gfx::rect_f(d(8), text_top, w - d(8), text_top + text_h),
+      &text,
+      D2D1_DRAW_TEXT_OPTIONS_NONE,
+      DWRITE_MEASURING_MODE_NATURAL,
+    );
+  }
+  Ok(())
+}
+
+fn make_card(scene: &Scene, dpi: u32, window: &WindowInfo, to: RectF) -> Result<Content> {
+  let gfx = &scene.gfx;
+  let surface = gfx.surface(to.width as i32, to.height as i32)?;
+  let text_format = gfx.text_format(scale(dpi, 14) as f32)?;
+  gfx.draw(&surface, |dc| {
+    draw_card(gfx, dc, dpi, window, to, &text_format)
+  })?;
+  let visual = gfx.visual()?;
+  unsafe {
+    visual.SetContent(&surface)?;
+    scene.cards.AddVisual(&visual, true, None)?;
+  }
+  Ok(Content::Card(visual))
+}
+
+/// Where a slot is drawn at the given openness, before any hover lift.
+fn slot_rect(o: &Overlay, slot: &Slot, openness: f32) -> RectF {
+  let to = RectF::lerp(slot.prev_to, slot.to, o.relayout.current());
+  RectF::lerp(slot.from, to, openness)
+}
+
+/// Positions everything for the given openness and commits the frame.
+fn apply(o: &Overlay, openness: f32) {
+  let Some(scene) = &o.scene else { return };
+  let lift = scale(unsafe { GetDpiForWindow(o.hwnd) }, HOVER_LIFT) as f32;
+  unsafe {
+    let _ = scene.blurred.SetOpacity2(openness);
+    for slot in &o.slots {
+      let r = slot_rect(o, slot, openness).grown(lift * slot.lift.current());
+      match &slot.content {
+        Content::Thumbnail(thumb) => {
+          let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION,
+            rcDestination: r.to_rect(),
+            ..Default::default()
+          };
+          let _ = DwmUpdateThumbnailProperties(*thumb, &props);
+        }
+        Content::Card(visual) => {
+          let s = r.width / slot.drawn_width;
+          let m = Matrix4x4 {
+            m11: s,
+            m22: s,
+            m33: 1.0,
+            m44: 1.0,
+            m41: r.left,
+            m42: r.top,
+            ..Default::default()
+          };
+          let _ = visual.SetTransform2(&m);
+          let _ = visual.SetOpacity2(openness);
+        }
+        Content::None => {}
+      }
+    }
+    let _ = scene.gfx.dcomp.Commit();
+  }
+}
+
+pub fn show(include_minimized: bool, animate: bool) {
+  // Reopening while closing: reverse from wherever it is.
+  if is_visible() {
+    let (hwnd, was_handing_off) = with(|o| {
+      o.animate = animate;
+      start_animation(o, 1.0);
+      o.pending_focus = None;
+      (o.hwnd, std::mem::replace(&mut o.handing_off, false))
+    });
+    // The clicked window has the foreground by now; take it back.
+    if was_handing_off {
+      unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+      }
+    }
+    return;
+  }
+
+  let hwnd = with(|o| o.hwnd);
+  let windows = enumerate::enumerate(include_minimized);
+  let monitor = enumerate::primary_monitor();
+  let dpi = unsafe { GetDpiForWindow(hwnd) };
+
+  // The overlay covers the work area, leaving the taskbar visible, and its
+  // client coordinates have their origin at the work area's top-left.
+  let mon = monitor.rect;
+  let origin = monitor.work;
+  let to_client = |r: Rect| Rect {
+    left: r.left - origin.left,
+    top: r.top - origin.top,
+    right: r.right - origin.left,
+    bottom: r.bottom - origin.top,
+  };
+  let pad = scale(dpi, 48);
+  let work = to_client(monitor.work);
+  let area = Rect {
+    left: work.left + pad,
+    top: work.top + pad,
+    right: work.right - pad,
+    bottom: work.bottom - pad,
+  };
+  let rects: Vec<Rect> = windows.iter().map(|w| to_client(w.rect)).collect();
+  let gap = scale(dpi, 24);
+  let dests = layout::layout(&rects, area, gap);
+
+  let ok = with(|o| -> Result<()> {
+    o.animate = animate;
+    o.area = area;
+    o.gap = gap;
+    o.relayout = Fade::at(1.0);
+    let scene = ensure_scene(o)?;
+    if let Err(e) = update_backdrop(scene, mon, dpi) {
+      log!("backdrop failed: {e}");
+    }
+    // The backdrop covers the whole monitor; shift it so it lines up with
+    // the real wallpaper.
+    let backdrop_offset = to_client(mon);
+    for visual in [&scene.sharp, &scene.blurred] {
+      unsafe {
+        visual.SetOffsetX2(backdrop_offset.left as f32)?;
+        visual.SetOffsetY2(backdrop_offset.top as f32)?;
+      }
+    }
+    // Thumbnails stack in registration order, so go bottom-most first to
+    // match the real Z order while windows overlap.
+    let mut slots = Vec::with_capacity(windows.len());
+    for (window, dest) in windows.iter().zip(&dests).rev() {
+      let to = RectF::from(*dest);
+      let (from, content) = if window.minimized {
+        let w = to.width * CARD_START_SCALE;
+        let h = to.height * CARD_START_SCALE;
+        let from = RectF {
+          left: (work.left + work.right) as f32 / 2.0 - w / 2.0,
+          top: work.bottom as f32 - h,
+          width: w,
+          height: h,
+        };
+        let content = make_card(scene, dpi, window, to).unwrap_or_else(|e| {
+          log!("card for {:?} failed: {e}", window.title);
+          Content::None
+        });
+        (from, content)
+      } else {
+        let content = register_thumbnail(hwnd, window).map_or(Content::None, Content::Thumbnail);
+        (RectF::from(to_client(window.rect)), content)
+      };
+      slots.push(Slot {
+        window: window.clone(),
+        layout_rect: to_client(window.rect),
+        from,
+        to,
+        prev_to: to,
+        content,
+        drawn_width: to.width,
+        lift: Fade::default(),
+        watch: None,
+      });
+    }
+    o.slots = slots;
+    o.openness = if animate { 0.0 } else { 1.0 };
+    apply(o, o.openness);
+    if animate {
+      start_animation(o, 1.0);
+    } else {
+      refresh_hover(o);
+    }
+    Ok(())
+  });
+  if let Err(e) = ok {
+    log!("failed to prepare overlay: {e}");
+    finish_close();
+    return;
+  }
+
+  // No RefCell borrows may be held here: these send messages to wndproc
+  // synchronously.
+  unsafe {
+    let _ = SetWindowPos(
+      hwnd,
+      Some(HWND_TOPMOST),
+      origin.left,
+      origin.top,
+      origin.width(),
+      origin.height(),
+      Default::default(),
+    );
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    focus(hwnd);
+    let _ = SetFocus(Some(hwnd));
+  }
+}
+
+fn start_animation(o: &mut Overlay, to: f32) {
+  set_hover(o, None);
+  let distance = (to - o.openness).abs();
+  o.animation = Some(Animation {
+    from: o.openness,
+    to,
+    start: None,
+    duration: DURATION.as_secs_f64() * distance.max(0.01) as f64,
+    stats: Stats::default(),
+  });
+}
+
+/// Starts closing: animated if enabled, otherwise immediately.
+pub fn close() {
+  if !is_visible() {
+    return;
+  }
+  let animate = with(|o| {
+    if o.animate {
+      start_animation(o, 0.0);
+    }
+    o.animate
+  });
+  if !animate {
+    finish_close();
+  }
+}
+
+/// Advances the running animation by one frame. Call once per composition
+/// frame while `is_animating()`.
+pub fn tick() {
+  let tick_start = Instant::now();
+  let closed = with(|o| {
+    let Some(a) = &mut o.animation else {
+      // Only hover effects or a relayout are moving; windows may have moved
+      // under the cursor.
+      apply(o, o.openness);
+      refresh_hover(o);
+      return false;
+    };
+    // Position for the refresh this frame will be shown on.
+    let timing = timing::current();
+    let shown_at = timing.map_or_else(timing::now, |t| t.next_vblank);
+    // Start one refresh back so the first frame already moves.
+    let start = *a
+      .start
+      .get_or_insert(shown_at - timing.map_or(1.0 / 60.0, |t| t.period));
+    let t = ((shown_at - start) / a.duration).clamp(0.0, 1.0) as f32;
+    let openness = a.from + (a.to - a.from) * ease_out_cubic(t);
+    o.openness = openness;
+    apply(o, openness);
+
+    let a = o.animation.as_mut().unwrap();
+    let st = &mut a.stats;
+    st.ticks += 1;
+    st.busy += tick_start.elapsed();
+    if let Some(tm) = timing {
+      if let Some(last) = st.last_refresh {
+        st.skipped += tm.refreshes.saturating_sub(last + 1);
+      }
+      st.last_refresh = Some(tm.refreshes);
+      st.first.get_or_insert(tm);
+    }
+    if t < 1.0 {
+      return false;
+    }
+    let (refreshes, composed) = match (st.first, timing) {
+      (Some(a), Some(b)) => (b.refreshes - a.refreshes + 1, b.frames - a.frames + 1),
+      _ => (0, 0),
+    };
+    log!(
+      "animation to {} done: {} ticks over {} refreshes ({} skipped), DWM composed {} frames, \
+       {:?} busy per tick",
+      a.to,
+      st.ticks,
+      refreshes,
+      st.skipped,
+      composed,
+      st.busy / st.ticks
+    );
+    let closed = a.to == 0.0;
+    o.animation = None;
+    if !closed {
+      refresh_hover(o);
+    }
+    closed
+  });
+  if closed {
+    finish_close();
+  }
+}
+
+/// Hides the overlay now and releases per-show resources.
+fn finish_close() {
+  let pending = with(|o| o.pending_focus.take());
+  if let Some(target) = pending {
+    // Still handing off, so the deactivation this causes is ignored.
+    focus(target);
+  }
+  let (hwnd, slots) = with(|o| {
+    o.animation = None;
+    o.openness = 0.0;
+    o.hovered = None;
+    o.handing_off = false;
+    (o.hwnd, std::mem::take(&mut o.slots))
+  });
+  for slot in &slots {
+    if let Content::Thumbnail(t) = slot.content {
+      unsafe {
+        let _ = DwmUnregisterThumbnail(t);
+      }
+    }
+    if let Some(hook) = slot.watch {
+      unsafe {
+        let _ = UnhookWinEvent(hook);
+      }
+    }
+  }
+  unsafe {
+    let _ = ShowWindow(hwnd, SW_HIDE);
+  }
+  with(|o| {
+    if let Some(scene) = &o.scene {
+      unsafe {
+        let _ = scene.cards.RemoveAllVisuals();
+        let _ = scene.gfx.dcomp.Commit();
+      }
+    }
+  });
+}
+
+/// The topmost slot under a point in client coordinates, at the current
+/// openness.
+fn hit_test(o: &Overlay, x: f32, y: f32) -> Option<usize> {
+  o.slots.iter().rposition(|slot| {
+    let r = slot_rect(o, slot, o.openness);
+    x >= r.left && x < r.left + r.width && y >= r.top && y < r.top + r.height
+  })
+}
+
+fn to_client(o: &Overlay, r: Rect) -> RectF {
+  let mut origin = RECT::default();
+  unsafe {
+    let _ = GetWindowRect(o.hwnd, &mut origin);
+  }
+  RectF::from(Rect {
+    left: r.left - origin.left,
+    top: r.top - origin.top,
+    right: r.right - origin.left,
+    bottom: r.bottom - origin.top,
+  })
+}
+
+/// Turns a restored window's card into a live thumbnail that animates from
+/// the slot to where the window reappeared.
+fn replace_card(o: &mut Overlay, index: usize) {
+  let hwnd = o.slots[index].window.hwnd;
+  let Some(rect) = enumerate::frame_bounds(hwnd) else {
+    log!(
+      "no frame bounds after restoring {:?}",
+      o.slots[index].window.title
+    );
+    return;
+  };
+  let from = to_client(o, rect);
+  let slot = &mut o.slots[index];
+  slot.window.rect = rect;
+  slot.window.minimized = false;
+  let Some(thumb) = register_thumbnail(o.hwnd, &slot.window) else {
+    return;
+  };
+  if let Content::Card(visual) = std::mem::replace(&mut slot.content, Content::Thumbnail(thumb))
+    && let Some(scene) = &o.scene
+  {
+    unsafe {
+      let _ = scene.cards.RemoveVisual(&visual);
+    }
+  }
+  slot.from = from;
+}
+
+/// Moves a slot's thumbnail to the top of the stack. DWM stacks thumbnails
+/// in registration order, so this re-registers it.
+fn raise(o: &mut Overlay, index: usize) {
+  let slot = o.slots.remove(index);
+  // Always-on-top windows stay above it, as they will for real. Slots are
+  // in Z order, bottom first, so those are at the end.
+  let pos = if slot.window.topmost {
+    o.slots.len()
+  } else {
+    o.slots
+      .iter()
+      .position(|s| s.window.topmost)
+      .unwrap_or(o.slots.len())
+  };
+  o.slots.insert(pos, slot);
+  for slot in &mut o.slots[pos..] {
+    if let Content::Thumbnail(old) = slot.content {
+      unsafe {
+        let _ = DwmUnregisterThumbnail(old);
+      }
+      slot.content =
+        register_thumbnail(o.hwnd, &slot.window).map_or(Content::None, Content::Thumbnail);
+    }
+  }
+}
+
+/// Gives `hwnd` the foreground. Usually allowed outright, since we either
+/// just got the hotkey or own the foreground; if not, a synthetic Alt press
+/// lifts the foreground lock.
+fn focus(hwnd: HWND) {
+  unsafe {
+    if SetForegroundWindow(hwnd).as_bool() {
+      return;
+    }
+    log!(
+      "SetForegroundWindow({:?}) failed, retrying with Alt",
+      hwnd.0
+    );
+    let alt = |flags| INPUT {
+      r#type: INPUT_KEYBOARD,
+      Anonymous: INPUT_0 {
+        ki: KEYBDINPUT {
+          wVk: VK_MENU,
+          dwFlags: flags,
+          ..Default::default()
+        },
+      },
+    };
+    SendInput(
+      &[alt(KEYBD_EVENT_FLAGS(0)), alt(KEYEVENTF_KEYUP)],
+      size_of::<INPUT>() as i32,
+    );
+    if !SetForegroundWindow(hwnd).as_bool() {
+      log!("SetForegroundWindow failed again");
+    }
+  }
+}
+
+/// Activates the window in slot `index` and closes the overlay around it.
+fn activate(index: usize) {
+  let (target, minimized, topmost) = with(|o| {
+    let window = &o.slots[index].window;
+    log!("activating {:?}", window.title);
+    o.handing_off = true;
+    (window.hwnd, window.minimized, window.topmost)
+  });
+  // Restoring and focusing deactivate the overlay synchronously, so no
+  // borrow may be held across them.
+  if minimized {
+    unsafe {
+      let _ = ShowWindow(target, SW_RESTORE);
+    }
+  }
+  with(|o| {
+    if minimized {
+      replace_card(o, index);
+    }
+    raise(o, index);
+    apply(o, o.openness);
+  });
+  hand_off(target, topmost);
+}
+
+/// Gives `target` the foreground and closes the overlay around it.
+fn hand_off(target: HWND, topmost: bool) {
+  with(|o| o.handing_off = true);
+  if topmost {
+    // Activating an always-on-top window brings it in front of the overlay
+    // (and apps like Windows Terminal re-raise themselves when activated),
+    // so wait until its thumbnail has landed on top of it.
+    with(|o| o.pending_focus = Some(target));
+  } else {
+    focus(target);
+  }
+  let animate = with(|o| {
+    if o.animate {
+      start_animation(o, 0.0);
+    }
+    o.animate
+  });
+  if !animate {
+    finish_close();
+  }
+}
+
+fn on_click(lparam: LPARAM) {
+  let x = (lparam.0 & 0xFFFF) as i16 as f32;
+  let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+  let (handing_off, hit) = with(|o| (o.handing_off, hit_test(o, x, y)));
+  if handing_off {
+    return;
+  }
+  match hit {
+    Some(index) => activate(index),
+    None => close(),
+  }
+}
+
+/// The slot under the mouse cursor.
+fn slot_under_cursor(o: &Overlay) -> Option<usize> {
+  let mut pt = POINT::default();
+  unsafe {
+    let _ = GetCursorPos(&mut pt);
+    let _ = ScreenToClient(o.hwnd, &mut pt);
+  }
+  hit_test(o, pt.x as f32, pt.y as f32)
+}
+
+/// Lifts the slot under the cursor, but only while the overlay is
+/// fully open and still.
+fn refresh_hover(o: &mut Overlay) {
+  let settled = o.animation.is_none() && o.openness >= 1.0 && !o.handing_off;
+  let index = if settled { slot_under_cursor(o) } else { None };
+  set_hover(o, index);
+}
+
+/// A value easing towards a target over time; retargeting starts from
+/// wherever it had got to.
+#[derive(Clone, Copy, Default)]
+struct Fade {
+  from: f32,
+  to: f32,
+  start: Option<Instant>,
+  duration: Duration,
+}
+
+impl Fade {
+  fn progress(&self) -> f32 {
+    match self.start {
+      Some(start) => {
+        (start.elapsed().as_secs_f32() / self.duration.as_secs_f32().max(1e-6)).min(1.0)
+      }
+      None => 1.0,
+    }
+  }
+
+  fn current(&self) -> f32 {
+    self.from + (self.to - self.from) * ease_out_cubic(self.progress())
+  }
+
+  fn done(&self) -> bool {
+    self.progress() >= 1.0
+  }
+
+  fn at(value: f32) -> Fade {
+    Fade {
+      from: value,
+      to: value,
+      ..Default::default()
+    }
+  }
+
+  /// Eases to `to` over `full` scaled by the distance left, or jumps there
+  /// if animations are off.
+  fn retarget(&mut self, to: f32, animate: bool, full: Duration) {
+    let from = self.current();
+    *self = if animate && from != to {
+      Fade {
+        from,
+        to,
+        start: Some(Instant::now()),
+        duration: full.mul_f32((to - from).abs()),
+      }
+    } else {
+      Fade::at(to)
+    };
+  }
+}
+
+/// Lifts the hovered slot.
+fn set_hover(o: &mut Overlay, index: Option<usize>) {
+  let hwnd = index.map(|i| o.slots[i].window.hwnd);
+  if hwnd == o.hovered {
+    return;
+  }
+  o.hovered = hwnd;
+  for (k, slot) in o.slots.iter_mut().enumerate() {
+    let lift = if index == Some(k) { 1.0 } else { 0.0 };
+    slot.lift.retarget(lift, o.animate, HOVER_FADE);
+  }
+  // Animated changes are picked up by tick(); apply instant ones now.
+  if !o.animate {
+    apply(o, o.openness);
+  }
+}
+
+fn on_mouse_move() {
+  let hwnd = with(|o| {
+    refresh_hover(o);
+    (!std::mem::replace(&mut o.tracking_leave, true)).then_some(o.hwnd)
+  });
+  // Ask for WM_MOUSELEAVE so the lift drops when the cursor moves onto
+  // the taskbar.
+  if let Some(hwnd) = hwnd {
+    let mut tme = TRACKMOUSEEVENT {
+      cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+      dwFlags: TME_LEAVE,
+      hwndTrack: hwnd,
+      dwHoverTime: 0,
+    };
+    unsafe {
+      let _ = TrackMouseEvent(&mut tme);
+    }
+  }
+}
+
+/// Asks the window in slot `index` to close, as its own close button would,
+/// and watches its process to see what happens: see `on_window_event`.
+fn request_close(o: &mut Overlay, index: usize) {
+  let slot = &mut o.slots[index];
+  if slot.watch.is_some() {
+    return;
+  }
+  let hwnd = slot.window.hwnd;
+  let mut pid = 0;
+  unsafe {
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let hook = SetWinEventHook(
+      EVENT_OBJECT_DESTROY,
+      EVENT_OBJECT_HIDE,
+      None,
+      Some(win_event),
+      pid,
+      0,
+      WINEVENT_OUTOFCONTEXT,
+    );
+    if hook.is_invalid() {
+      log!("SetWinEventHook for {:?} failed", slot.window.title);
+      return;
+    }
+    slot.watch = Some(hook);
+    log!("closing {:?}", slot.window.title);
+    if let Err(e) = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) {
+      log!("WM_CLOSE to {:?} failed: {e}", slot.window.title);
+    }
+  }
+}
+
+unsafe extern "system" fn win_event(
+  hook: HWINEVENTHOOK,
+  event: u32,
+  hwnd: HWND,
+  id_object: i32,
+  id_child: i32,
+  _thread: u32,
+  _time: u32,
+) {
+  if id_object == OBJID_WINDOW.0 && id_child == CHILDID_SELF as i32 {
+    on_window_event(hook, event, hwnd);
+  }
+}
+
+/// A window event from a process with a window we asked to close:
+/// - that window was destroyed or hidden: it's closed, so drop its slot;
+/// - one of its own windows appeared: it's asking something (e.g. "save
+///   changes?"), so close the overlay and bring that forward.
+///
+/// Anything else, including a question asked inside the window itself, is
+/// left alone; the live thumbnail shows it.
+fn on_window_event(hook: HWINEVENTHOOK, event: u32, hwnd: HWND) {
+  let prompt = with(|o| {
+    let index = o.slots.iter().position(|s| s.watch == Some(hook))?;
+    let target = o.slots[index].window.hwnd;
+    match event {
+      EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE if hwnd == target => {
+        log!("{:?} closed", o.slots[index].window.title);
+        remove_slot(o, index);
+        relayout(o);
+        None
+      }
+      EVENT_OBJECT_SHOW
+        if hwnd != target && unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } == target =>
+      {
+        log!("{:?} is asking something", o.slots[index].window.title);
+        Some(hwnd)
+      }
+      _ => None,
+    }
+  });
+  if let Some(dialog) = prompt {
+    hand_off(dialog, false);
+  }
+}
+
+fn remove_slot(o: &mut Overlay, index: usize) {
+  let slot = o.slots.remove(index);
+  unsafe {
+    if let Some(hook) = slot.watch {
+      let _ = UnhookWinEvent(hook);
+    }
+    match slot.content {
+      Content::Thumbnail(t) => {
+        let _ = DwmUnregisterThumbnail(t);
+      }
+      Content::Card(visual) => {
+        if let Some(scene) = &o.scene {
+          let _ = scene.cards.RemoveVisual(&visual);
+        }
+      }
+      Content::None => {}
+    }
+  }
+  if o.hovered == Some(slot.window.hwnd) {
+    o.hovered = None;
+  }
+}
+
+/// Lays the remaining windows out again and eases them into place.
+fn relayout(o: &mut Overlay) {
+  let rects: Vec<Rect> = o.slots.iter().map(|s| s.layout_rect).collect();
+  let dests = layout::layout(&rects, o.area, o.gap);
+  let progress = o.relayout.current();
+  for (slot, dest) in o.slots.iter_mut().zip(dests) {
+    slot.prev_to = RectF::lerp(slot.prev_to, slot.to, progress);
+    slot.to = RectF::from(dest);
+  }
+  o.relayout = Fade::at(0.0);
+  o.relayout.retarget(1.0, o.animate, RELAYOUT);
+  apply(o, o.openness);
+}
+
+fn on_middle_click(lparam: LPARAM) {
+  let x = (lparam.0 & 0xFFFF) as i16 as f32;
+  let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+  with(|o| {
+    if o.handing_off || o.animation.is_some() {
+      return;
+    }
+    if let Some(index) = hit_test(o, x, y) {
+      request_close(o, index);
+    }
+  });
+}
+
+/// Arrow over the backdrop, pointing hand over a window or card.
+fn update_cursor() {
+  let over_slot = with(|o| !o.handing_off && slot_under_cursor(o).is_some());
+  unsafe {
+    if let Ok(cursor) = LoadCursorW(None, if over_slot { IDC_HAND } else { IDC_ARROW }) {
+      SetCursor(Some(cursor));
+    }
+  }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+  match msg {
+    WM_KEYDOWN if wparam.0 as u16 == VK_ESCAPE.0 => {
+      close();
+      LRESULT(0)
+    }
+    WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+      update_cursor();
+      LRESULT(1)
+    }
+    WM_MOUSEMOVE => {
+      on_mouse_move();
+      LRESULT(0)
+    }
+    WM_MOUSELEAVE => {
+      with(|o| {
+        o.tracking_leave = false;
+        set_hover(o, None);
+      });
+      LRESULT(0)
+    }
+    WM_LBUTTONUP => {
+      on_click(lparam);
+      LRESULT(0)
+    }
+    WM_MBUTTONUP => {
+      on_middle_click(lparam);
+      LRESULT(0)
+    }
+    WM_RBUTTONUP => {
+      if !with(|o| o.handing_off) {
+        close();
+      }
+      LRESULT(0)
+    }
+    WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+      // Another window took the foreground; get out of its way at once,
+      // unless it's the one we just activated.
+      if is_visible() && !with(|o| o.handing_off) {
+        finish_close();
+      }
+      LRESULT(0)
+    }
+    _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+  }
+}
