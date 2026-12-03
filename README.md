@@ -56,7 +56,7 @@ Development
 
 ### From Windows
 
-```
+```powershell
 cargo build --release
 cargo clippy --all-targets
 cargo test
@@ -82,7 +82,7 @@ Stop vista (`taskkill /IM vista.exe /F`) before rebuilding.
 
 From PowerShell:
 
-```
+```powershell
 winget install Rustlang.Rustup
 $override = @(
   "--quiet --wait"
