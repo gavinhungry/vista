@@ -76,15 +76,22 @@ stop_running() {
   fi
 }
 
+# The directory cargo builds into for the given arguments.
 profile() {
-  local arg
+  local arg prev= name=dev
   for arg in "$@"; do
-    if [[ $arg == --release || $arg == -r ]]; then
-      echo release
-      return
-    fi
+    case $arg in
+      --release | -r) name=release ;;
+      --profile=*) name=${arg#--profile=} ;;
+      *) if [[ $prev == --profile ]]; then name=$arg; fi ;;
+    esac
+    prev=$arg
   done
-  echo debug
+  case $name in
+    dev | test) echo debug ;;
+    bench) echo release ;;
+    *) echo "$name" ;;
+  esac
 }
 
 exe_path() {
