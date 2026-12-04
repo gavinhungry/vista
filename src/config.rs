@@ -70,7 +70,7 @@ pub enum Previews {
   Thumbnails,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
   hotkey: String,
@@ -104,17 +104,26 @@ pub struct Config {
   pub defer_captures: bool,
 }
 
-impl Default for Config {
-  fn default() -> Self {
-    let raw = RawConfig::default();
-    Self {
-      hotkey: raw.hotkey.parse().expect("default hotkey is valid"),
+impl TryFrom<RawConfig> for Config {
+  type Error = String;
+
+  fn try_from(raw: RawConfig) -> Result<Self, String> {
+    Ok(Self {
+      hotkey: raw.hotkey.parse().map_err(|e| format!("hotkey: {e}"))?,
       include_minimized: raw.include_minimized,
       show_taskbar: raw.show_taskbar,
       animations: raw.animations,
       previews: raw.previews,
       defer_captures: raw.defer_captures,
-    }
+    })
+  }
+}
+
+impl Default for Config {
+  fn default() -> Self {
+    RawConfig::default()
+      .try_into()
+      .expect("default hotkey is valid")
   }
 }
 
@@ -141,23 +150,21 @@ pub fn load() -> Result<Config, String> {
   let path = ensure_exists()?;
   let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
   let raw: RawConfig = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-  let hotkey = raw
-    .hotkey
-    .parse()
-    .map_err(|e| format!("{}: hotkey: {e}", path.display()))?;
-  Ok(Config {
-    hotkey,
-    include_minimized: raw.include_minimized,
-    show_taskbar: raw.show_taskbar,
-    animations: raw.animations,
-    previews: raw.previews,
-    defer_captures: raw.defer_captures,
-  })
+  raw
+    .try_into()
+    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn template_matches_the_defaults() {
+    let template: RawConfig = toml::from_str(DEFAULT_CONFIG).unwrap();
+    assert_eq!(template, RawConfig::default());
+    assert_eq!(Config::default().hotkey, template.hotkey.parse().unwrap());
+  }
 
   #[test]
   fn capture_deferral_is_opt_out() {
