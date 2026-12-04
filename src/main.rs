@@ -12,6 +12,7 @@ mod log;
 mod overlay;
 mod search;
 mod timing;
+mod transition;
 mod wallpaper;
 
 use std::cell::RefCell;

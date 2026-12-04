@@ -99,7 +99,7 @@ pub fn update(
 ) -> Result<()> {
   let n = radius.ceil() as i32;
   let (w, h) = (dest.right - dest.left, dest.bottom - dest.top);
-  if radius < 0.5 || w < 2 * n || h < 2 * n {
+  if opacity == 0.0 || radius < 0.5 || w < 2 * n || h < 2 * n {
     for cap in caps.iter() {
       unsafe { cap.visual.SetOpacity2(0.0)? };
     }

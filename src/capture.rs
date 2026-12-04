@@ -9,7 +9,7 @@
 //! posted message. New frames are announced the same way.
 
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,25 @@ pub const HANDOVER: Duration = Duration::from_millis(100);
 /// flood the message queue with them.
 static FRAMES_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// A slot incarnation, unique across shows and even if Windows reuses an HWND.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+  hwnd: isize,
+  serial: u64,
+}
+
+impl Request {
+  pub fn new(hwnd: HWND) -> Self {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    Self {
+      hwnd: hwnd.0 as isize,
+      serial: NEXT.fetch_add(1, Ordering::Relaxed),
+    }
+  }
+}
+
+pub type Startup = Receiver<(Request, Result<Started>)>;
+
 /// What's needed to capture windows on this GPU device: present only if
 /// capture is supported and allowed without the yellow border.
 pub struct Capturer {
@@ -99,27 +118,25 @@ impl Capturer {
   }
 
   /// Starts capturing `windows` on a worker thread. Each result is sent
-  /// back with its window (as an integer handle), and `started_msg` is
+  /// back with its slot's request ID, and `started_msg` is
   /// posted to `notify` after each. New frames post `frames_msg`.
   pub fn start_all(
     &self,
-    windows: Vec<HWND>,
+    windows: Vec<Request>,
     notify: HWND,
     started_msg: u32,
     frames_msg: u32,
-  ) -> Receiver<(isize, Result<Started>)> {
+  ) -> Startup {
     let (tx, rx) = mpsc::channel();
     let device = SendDevice(self.device.clone());
-    // HWNDs are plain handles, but not Send; pass them as integers.
-    let windows: Vec<isize> = windows.iter().map(|w| w.0 as isize).collect();
     let notify = notify.0 as isize;
     std::thread::spawn(move || {
       let device = device;
       let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
       let notify = HWND(notify as _);
-      for handle in windows {
-        let started = Started::new(&device.0, HWND(handle as _), notify, frames_msg);
-        if tx.send((handle, started)).is_err() {
+      for request in windows {
+        let started = Started::new(&device.0, HWND(request.hwnd as _), notify, frames_msg);
+        if tx.send((request, started)).is_err() {
           return;
         }
         unsafe {
@@ -206,8 +223,8 @@ pub struct Capture {
   /// Size and corner radius the surface was last drawn at.
   pub drawn: (i32, i32),
   drawn_radius: f32,
-  /// When the first frame was drawn.
-  ready_at: Option<Instant>,
+  /// Start of the current uninterrupted period displayed over the thumbnail.
+  shown_since: Option<Instant>,
 }
 
 impl Capture {
@@ -219,19 +236,27 @@ impl Capture {
       last: None,
       drawn: (0, 0),
       drawn_radius: 0.0,
-      ready_at: None,
+      shown_since: None,
     }
   }
 
   /// Whether a frame has been drawn yet; until then, show the thumbnail.
   pub fn ready(&self) -> bool {
-    self.ready_at.is_some()
+    self.surface.is_some()
   }
 
-  /// Whether it's had a frame for `HANDOVER`, so its thumbnail can go (for
-  /// windows that appear after the rest have switched over).
+  pub fn set_showing(&mut self, show: bool) {
+    if show {
+      self.shown_since.get_or_insert_with(Instant::now);
+    } else {
+      self.shown_since = None;
+    }
+  }
+
+  /// Time spent preparing frames while occluded doesn't count toward the
+  /// handover. Restart it whenever a crossing gives way to a thumbnail.
   pub fn handed_over(&self) -> bool {
-    self.ready_at.is_some_and(|t| t.elapsed() >= HANDOVER)
+    self.shown_since.is_some_and(|t| t.elapsed() >= HANDOVER)
   }
 
   /// Draws the newest frame at `size` (the size it's shown at, so it's
@@ -252,14 +277,16 @@ impl Capture {
       return Ok(false);
     }
     let content = frame.ContentSize()?;
-    if self.surface.is_none() || self.drawn != size {
-      let surface = gfx.surface(size.0, size.1)?;
-      unsafe { self.visual.SetContent(&surface)? };
-      self.surface = Some(surface);
-    }
+    // Keep the last good surface attached until its resized replacement
+    // contains a frame. DXGI access or drawing can fail during a resize.
+    let replacement = if self.drawn != size || self.surface.is_none() {
+      Some(gfx.surface(size.0, size.1)?)
+    } else {
+      None
+    };
     let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
     let dxgi: IDXGISurface = unsafe { access.GetInterface()? };
-    let surface = self.surface.as_ref().unwrap();
+    let surface = replacement.as_ref().or(self.surface.as_ref()).unwrap();
     let (w, h) = (size.0 as f32, size.1 as f32);
     gfx.draw(surface, |dc| unsafe {
       dc.Clear(None);
@@ -314,6 +341,12 @@ impl Capture {
       }
       Ok(())
     })?;
+    if let Some(surface) = replacement {
+      unsafe { self.visual.SetContent(&surface)? };
+      self.surface = Some(surface);
+    }
+    self.drawn = size;
+    self.drawn_radius = radius;
     // A resized window's frames no longer fit the buffers; resize them.
     if content != self.started.size {
       self.started.pool.Recreate(
@@ -324,9 +357,6 @@ impl Capture {
       )?;
       self.started.size = content;
     }
-    self.drawn = size;
-    self.drawn_radius = radius;
-    self.ready_at.get_or_insert_with(Instant::now);
     Ok(true)
   }
 
