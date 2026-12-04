@@ -80,6 +80,7 @@ Development
 
 ```powershell
 cargo build --release
+cargo fmt --check
 cargo clippy --all-targets
 cargo test
 ```
@@ -97,7 +98,7 @@ Stop vista (`taskkill /IM vista.exe /F`) before rebuilding.
 ./dev.sh start --admin        ...as administrator (UAC prompt)
 ./dev.sh stop [--admin]       stop any running copy (--admin: an elevated one)
 ./dev.sh dist                 release builds without logging, to dist/vista-{x64,arm64}.exe
-./dev.sh check                clippy and tests
+./dev.sh check                formatting, clippy and tests
 ./dev.sh cargo <args>         any other cargo command
 ```
 

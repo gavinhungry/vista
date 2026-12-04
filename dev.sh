@@ -18,7 +18,7 @@ Usage: ./dev.sh <command> [args]
                       one (a UAC prompt)
   dist                release builds without logging, to
                       dist/vista-{x64,arm64}.exe
-  check               clippy and tests
+  check               formatting, clippy and tests
   cargo <args>        run any other cargo command
 
 Build output goes to %USERPROFILE%\.cargo-target\vista unless
@@ -150,6 +150,7 @@ case $command in
     dist
     ;;
   check)
+    cargo.exe fmt --check
     cargo.exe clippy --all-targets -- -D warnings
     cargo.exe test
     ;;
