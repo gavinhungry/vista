@@ -60,7 +60,7 @@ use windows::core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
 
 use crate::capture;
-use crate::config::Previews;
+use crate::config::{Config, Previews};
 use crate::corners;
 use crate::enumerate::{self, Rect, Role, Surface, WindowInfo};
 use crate::gfx::{self, Gfx};
@@ -366,6 +366,9 @@ struct Overlay {
   /// for how many windows, to log how long it took.
   capture_rx: Option<capture::Startup>,
   capture_start: Option<(Instant, usize)>,
+  /// On an animated fresh open, the live thumbnails carry the movement.
+  /// Start WGC only once we commit the settled grid.
+  defer_captures: bool,
   /// When captures began starting, and when they switched over from
   /// thumbnails; see `capture_switch`.
   capture_began: Option<Instant>,
@@ -504,6 +507,7 @@ pub fn create() -> Result<()> {
       previews: Previews::default(),
       capture_rx: None,
       capture_start: None,
+      defer_captures: false,
       capture_began: None,
       captures_live_at: Cell::new(None),
       late_capture_rx: Vec::new(),
@@ -1862,7 +1866,8 @@ fn on_new_windows() {
   }
 }
 
-pub fn show(include_minimized: bool, animate: bool, previews: Previews, show_taskbar: bool) {
+pub fn show(config: &Config) {
+  let animate = config.animations.enabled();
   // Reopening while closing: reverse from wherever it is.
   if is_visible() {
     let (hwnd, was_handing_off, yielded) = with(|o| {
@@ -1894,12 +1899,13 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews, show_tas
 
   let (hwnd, ui_hwnd, top_hwnd) = with(|o| (o.hwnd, o.ui_hwnd, o.top_hwnd));
   let monitor = enumerate::primary_monitor();
-  let origin = if show_taskbar {
+  let origin = if config.show_taskbar {
     monitor.work
   } else {
     monitor.rect
   };
-  let inventory = enumerate::enumerate(include_minimized, monitor, animate.then_some(origin));
+  let inventory =
+    enumerate::enumerate(config.include_minimized, monitor, animate.then_some(origin));
   let windows = inventory.windows;
   let dpi = unsafe { GetDpiForWindow(hwnd) };
 
@@ -1944,8 +1950,8 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews, show_tas
         sources.push(Surface::moving(w));
       }
     }
-    o.previews = previews;
-    o.include_minimized = include_minimized;
+    o.previews = config.previews;
+    o.include_minimized = config.include_minimized;
     o.area = area;
     o.gap = gap;
     o.relayout = Fade::at(1.0);
@@ -2077,10 +2083,11 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews, show_tas
     focus(hwnd);
     let _ = SetFocus(Some(hwnd));
   }
-  // The overview shows thumbnails straight away; captures take over as each
-  // starts, so starting them doesn't delay it opening.
   with(|o| {
-    start_captures(o);
+    o.defer_captures = config.defer_captures && animate && config.previews == Previews::Capture;
+    if !o.defer_captures {
+      start_captures(o);
+    }
     watch_windows(o);
     if animate {
       watch_details(o);
@@ -2091,7 +2098,7 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews, show_tas
 /// Starts capturing one window that appeared while the overview is open, if
 /// previews are captured.
 fn start_capture(o: &mut Overlay, hwnd: HWND) {
-  if o.previews != Previews::Capture {
+  if o.defer_captures || o.previews != Previews::Capture {
     return;
   }
   let Some(capturer) = o.scene.as_ref().and_then(|s| s.capturer.as_ref()) else {
@@ -2187,7 +2194,7 @@ fn on_captures_started() {
       o.capture_start = None;
     }
     // Frames may have arrived before the capture was attached.
-    apply(o, o.openness);
+    apply_capture_update(o);
     stale
   });
   // Stop captures whose window has gone, now the overlay's state is free.
@@ -2235,10 +2242,17 @@ fn attach_capture(
   Ok(())
 }
 
-/// Captures have new frames: redraw them.
+// A transition tick already collects the newest frame from every pool.
+// When stationary, a static window may never send another notification.
+fn apply_capture_update(o: &Overlay) {
+  if o.animation.is_none() {
+    apply(o, o.openness);
+  }
+}
+
 fn on_capture_frames() {
   capture::frames_handled();
-  with(|o| apply(o, o.openness));
+  with(|o| apply_capture_update(o));
 }
 
 /// Captures have shown long enough over their thumbnails to hide those.
@@ -2248,7 +2262,7 @@ fn on_handover() {
       let _ = KillTimer(Some(o.hwnd), HANDOVER_TIMER);
     }
     o.handover_pending.set(false);
-    apply(o, o.openness);
+    apply_capture_update(o);
   });
 }
 
@@ -2558,6 +2572,9 @@ pub fn tick() {
       o.stack.settle();
       stop_watching(&mut o.detail_hooks);
       o.dirty_stack = false;
+      if std::mem::take(&mut o.defer_captures) {
+        start_captures(o);
+      }
     }
     false
   });
@@ -2594,6 +2611,7 @@ fn finish_close() {
     o.handing_off = false;
     o.yielding_focus = false;
     o.capture_start = None;
+    o.defer_captures = false;
     o.capture_began = None;
     o.captures_live_at.set(None);
     o.handover_pending.set(false);

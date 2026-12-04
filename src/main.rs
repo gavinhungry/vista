@@ -102,12 +102,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         overlay::close();
       } else {
         let config = APP.with_borrow(|app| app.as_ref().unwrap().config.clone());
-        overlay::show(
-          config.include_minimized,
-          config.animations.enabled(),
-          config.previews,
-          config.show_taskbar,
-        );
+        overlay::show(&config);
       }
       LRESULT(0)
     }
@@ -134,19 +129,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
   }
 }
 
-/// A normal message loop, except while the overlay animates: then it drains
-/// pending messages, advances one frame, and waits for the next composition.
+/// While animating, give queued messages a turn before each frame, without
+/// letting a continuous stream of capture notifications postpone movement.
 fn run_message_loop() {
   let mut msg = MSG::default();
   unsafe {
     loop {
       if overlay::is_animating() {
+        let began = std::time::Instant::now();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
           if msg.message == WM_QUIT {
             return;
           }
           let _ = TranslateMessage(&msg);
           DispatchMessageW(&msg);
+          if began.elapsed() >= std::time::Duration::from_millis(2) {
+            break;
+          }
         }
         overlay::tick();
         let _ = DwmFlush();

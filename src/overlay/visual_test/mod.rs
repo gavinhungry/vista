@@ -1,6 +1,7 @@
 //! Interactive displayed-pixel test driven by the adjacent RendererProbe.cs. Uses
 //! its own process and overlay; doesn't claim Vista's hotkey or singleton.
 use super::*;
+use crate::config::Animations;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
   BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SRCCOPY, SelectObject,
@@ -13,6 +14,14 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
   DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
+
+fn config(previews: Previews) -> Config {
+  Config {
+    previews,
+    animations: Animations::On,
+    ..Config::default()
+  }
+}
 
 fn pixel(x: i32, y: i32) -> u32 {
   unsafe {
@@ -103,7 +112,10 @@ fn overview() {
     "fixture tool must cover the reference pixel"
   );
   let began = Instant::now();
-  show(true, true, mode, false);
+  show(&config(mode));
+  assert!(with(
+    |o| o.capture_start.is_none() && o.capture_began.is_none()
+  ));
   let mut samples = Vec::new();
   let mut first_motion = None;
   while is_animating() {
@@ -113,11 +125,19 @@ fn overview() {
     first_motion.get_or_insert_with(|| began.elapsed());
     samples.push(pixel(x, y));
   }
-  // Let queued captures arrive at a static grid, including the handover timer.
+  // Capture startup is serial and depends on the number of real desktop
+  // windows. Wait for the fixture's actual handover rather than a fixed delay.
   let settled = Instant::now();
-  while settled.elapsed() < Duration::from_millis(400) {
+  loop {
     pump();
     present();
+    if mode != Previews::Capture || with(|o| o.stack.moving(app).is_some_and(|l| !l.visible())) {
+      break;
+    }
+    assert!(
+      settled.elapsed() < Duration::from_secs(3),
+      "fixture capture never took over"
+    );
   }
   let open = pixel(x, y);
   let center = with(|o| {
@@ -251,12 +271,20 @@ fn overview() {
     "landed pattern moved or was resampled"
   );
 
-  show(true, true, mode, false);
+  let immediate = Config {
+    defer_captures: false,
+    ..config(mode)
+  };
+  show(&immediate);
+  assert_eq!(
+    with(|o| o.capture_began.is_some()),
+    mode == Previews::Capture
+  );
   tick();
   present();
   let before = with(|o| (o.openness, o.detail_alpha));
   close();
-  show(true, true, mode, false);
+  show(&immediate);
   assert_eq!(with(|o| (o.openness, o.detail_alpha)), before);
   let fallback = enumerate::surfaces(enumerate::primary_monitor(), with(|o| o.work), None)
     .into_iter()
@@ -271,10 +299,19 @@ fn overview() {
   });
   finish_close();
 
-  show(true, false, mode, false);
+  show(&Config {
+    animations: Animations::Off,
+    ..config(mode)
+  });
   assert!(with(|o| o.animation.is_none()
     && o.detail_hooks.is_empty()
     && !o.stack.has_desktop()));
+  if mode == Previews::Capture {
+    assert!(
+      with(|o| o.capture_began.is_some()),
+      "static grid should start captures immediately"
+    );
+  }
   close();
   assert!(!is_visible());
 
@@ -285,7 +322,7 @@ fn overview() {
     0xff,
     "rear fixture must start behind A"
   );
-  show(true, true, mode, false);
+  show(&config(mode));
   settle();
   on_click(slot_center(rear));
   let mut last_color = None;
@@ -308,7 +345,7 @@ fn overview() {
     "selected window must still be in front after hide"
   );
 
-  show(true, true, mode, false);
+  show(&config(mode));
   settle();
   // Left of the grid padding, inside the rear window's desktop client.
   let sample = (r.left + 8, r.top + 138);
@@ -353,7 +390,10 @@ fn taskbar_and_deactivation(mode: Previews, incoming: HWND) {
   };
   for keep in [true, false] {
     let notification_state = unsafe { SHQueryUserNotificationState().unwrap() };
-    show(true, true, mode, keep);
+    show(&Config {
+      show_taskbar: keep,
+      ..config(mode)
+    });
     settle();
     assert_eq!(
       unsafe { SHQueryUserNotificationState().unwrap() },
@@ -407,7 +447,10 @@ fn taskbar_and_deactivation(mode: Previews, incoming: HWND) {
           landing_error < hidden_error / 10,
           "clock, tray glyphs and backdrop should already match before hide"
         );
-        show(true, true, mode, keep);
+        show(&Config {
+          show_taskbar: keep,
+          ..config(mode)
+        });
         settle();
       }
     }
@@ -459,7 +502,10 @@ fn taskbar_and_deactivation(mode: Previews, incoming: HWND) {
     }
     assert!(seen);
     if !keep {
-      show(true, true, mode, keep);
+      show(&Config {
+        show_taskbar: keep,
+        ..config(mode)
+      });
       settle();
       assert!(is_open() && unsafe { GetForegroundWindow() } == hwnd);
       // A newly created slot follows the usual delayed eligibility check.
@@ -486,7 +532,10 @@ fn taskbar_and_deactivation(mode: Previews, incoming: HWND) {
       let _ = ShowWindow(incoming, SW_HIDE);
     }
   }
-  show(true, false, mode, false);
+  show(&Config {
+    animations: Animations::Off,
+    ..config(mode)
+  });
   unsafe {
     let _ = ShowWindow(incoming, SW_SHOW);
     let _ = SetForegroundWindow(incoming);
@@ -527,7 +576,7 @@ fn shell_dismissals() {
     );
   };
   for start_menu in [false, true] {
-    show(true, true, Previews::Capture, false);
+    show(&config(Previews::Capture));
     settle();
     if start_menu {
       chord(&[VK_LWIN]);
@@ -587,7 +636,7 @@ fn hosted_close_recovery() {
   let frame = enumerate::frame_bounds(hwnd).unwrap();
   create().unwrap();
   prepare_backdrop();
-  show(true, true, Previews::Capture, false);
+  show(&config(Previews::Capture));
   settle();
   let (hwnd, pid, native_host) = with(|o| {
     let i = o.slots.iter().position(|s| s.window.hwnd == hwnd).unwrap();
@@ -684,7 +733,7 @@ fn calculator_close() {
   }
   create().unwrap();
   prepare_backdrop();
-  show(true, true, Previews::Capture, false);
+  show(&config(Previews::Capture));
   settle();
   let r = enumerate::frame_bounds(hwnd).unwrap();
   // Sample inside the original client but away from any preview, including
