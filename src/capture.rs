@@ -188,8 +188,11 @@ impl Started {
     let notify = notify.0 as isize;
     pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
       if !FRAMES_PENDING.swap(true, Ordering::AcqRel) {
-        unsafe {
-          let _ = PostMessageW(Some(HWND(notify as _)), frames_msg, WPARAM(0), LPARAM(0));
+        let posted =
+          unsafe { PostMessageW(Some(HWND(notify as _)), frames_msg, WPARAM(0), LPARAM(0)) };
+        // Nothing would clear the flag for a message that was never queued.
+        if posted.is_err() {
+          FRAMES_PENDING.store(false, Ordering::Release);
         }
       }
       Ok(())
