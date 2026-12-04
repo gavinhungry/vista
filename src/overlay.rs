@@ -32,7 +32,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
+use windows::Win32::System::Registry::{
+  HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -251,6 +253,8 @@ struct SearchBox {
   shadow: Option<ID2D1Bitmap1>,
   /// Colour of the focus underline.
   accent: D2D1_COLOR_F,
+  /// Colours for the current Windows theme, light or dark.
+  colors: SearchColors,
 }
 
 struct Overlay {
@@ -812,28 +816,28 @@ fn draw_search_box(
     dc.GetTransform(&mut base);
     dc.SetTransform(&(Matrix3x2::translation(sb.margin, sb.margin) * base));
 
-    // Dark and translucent over the blurred backdrop, like Windows' dark
-    // mode acrylic; a little lighter when hovered.
+    // A little lighter (or in light mode, whiter) when hovered.
+    let c = &sb.colors;
     let fill = if hover == SearchHit::Outside {
-      gfx::color(28, 28, 32, 0.6)
+      c.fill
     } else {
-      gfx::color(44, 44, 50, 0.6)
+      c.fill_hover
     };
     let fill = dc.CreateSolidColorBrush(&fill, None)?;
-    let text = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.95), None)?;
-    let caret = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.75), None)?;
-    let dim = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.6), None)?;
-    let placeholder = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.35), None)?;
-    let selected = dc.CreateSolidColorBrush(&gfx::color(0, 120, 212, 0.7), None)?;
-    // Fluent's elevation border: lighter along the top than the bottom.
+    let text = dc.CreateSolidColorBrush(&c.text, None)?;
+    let caret = dc.CreateSolidColorBrush(&c.caret, None)?;
+    let dim = dc.CreateSolidColorBrush(&c.icon, None)?;
+    let placeholder = dc.CreateSolidColorBrush(&c.placeholder, None)?;
+    let selected = dc.CreateSolidColorBrush(&c.selection, None)?;
+    // Fluent's elevation border.
     let stops = [
       D2D1_GRADIENT_STOP {
         position: 0.0,
-        color: gfx::color(255, 255, 255, 0.16),
+        color: c.border_top,
       },
       D2D1_GRADIENT_STOP {
         position: 1.0,
-        color: gfx::color(255, 255, 255, 0.05),
+        color: c.border_bottom,
       },
     ];
     let stops = dc.CreateGradientStopCollection(
@@ -905,7 +909,7 @@ fn draw_search_box(
       w - pad
     } else {
       if hover == SearchHit::Clear {
-        let hot = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.08), None)?;
+        let hot = dc.CreateSolidColorBrush(&c.clear_hover, None)?;
         dc.FillRoundedRectangle(
           &D2D1_ROUNDED_RECT {
             rect: gfx::rect_f(
@@ -1071,6 +1075,8 @@ fn setup_search(o: &mut Overlay, rect: RectF) -> Result<()> {
   let shadow = search_shadow(&scene.gfx, dpi, size, margin, rect)
     .inspect_err(|e| log!("search box shadow failed: {e}"))
     .ok();
+  // Read each time the overview opens, so theme and accent changes apply.
+  let light = light_theme();
   o.search = Some(SearchBox {
     surface,
     left: rect.left,
@@ -1080,7 +1086,8 @@ fn setup_search(o: &mut Overlay, rect: RectF) -> Result<()> {
     margin,
     scroll: Cell::new(0.0),
     shadow,
-    accent: accent_color(),
+    accent: accent_color(light),
+    colors: SearchColors::new(light),
   });
   draw_search(o);
   Ok(())
@@ -1154,11 +1161,12 @@ fn search_shadow(
   Ok(shadow)
 }
 
-/// The Windows accent colour, in the lighter shade Windows 11 uses for
-/// accents in dark mode, or its default blue if it can't be read.
-fn accent_color() -> D2D1_COLOR_F {
+/// The Windows accent colour, in the shade Windows 11 uses for accents in
+/// the current theme (a lighter one in dark mode, a darker one in light
+/// mode), or its default blue if it can't be read.
+fn accent_color(light: bool) -> D2D1_COLOR_F {
   // AccentPalette holds eight RGBA shades, lightest first; dark mode uses
-  // the second.
+  // the second, light mode the fifth.
   let mut palette = [0u8; 32];
   let mut len = palette.len() as u32;
   let ok = unsafe {
@@ -1172,10 +1180,85 @@ fn accent_color() -> D2D1_COLOR_F {
       Some(&mut len),
     )
   };
-  if ok.is_ok() && len >= 8 {
-    gfx::color(palette[4], palette[5], palette[6], 1.0)
+  let shade = if light { 4 } else { 1 };
+  if ok.is_ok() && len as usize >= (shade + 1) * 4 {
+    let c = &palette[shade * 4..];
+    gfx::color(c[0], c[1], c[2], 1.0)
+  } else if light {
+    gfx::color(0x00, 0x5F, 0xB8, 1.0)
   } else {
     gfx::color(0x60, 0xCD, 0xFF, 1.0)
+  }
+}
+
+/// Whether Windows is set to light mode for apps.
+fn light_theme() -> bool {
+  let mut value = 0u32;
+  let mut len = size_of::<u32>() as u32;
+  let ok = unsafe {
+    RegGetValueW(
+      HKEY_CURRENT_USER,
+      w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+      w!("AppsUseLightTheme"),
+      RRF_RT_REG_DWORD,
+      None,
+      Some(&mut value as *mut u32 as _),
+      Some(&mut len),
+    )
+  };
+  ok.is_ok() && value != 0
+}
+
+/// The search box's colours for a theme.
+struct SearchColors {
+  fill: D2D1_COLOR_F,
+  fill_hover: D2D1_COLOR_F,
+  text: D2D1_COLOR_F,
+  caret: D2D1_COLOR_F,
+  /// The search glyph and clear button.
+  icon: D2D1_COLOR_F,
+  placeholder: D2D1_COLOR_F,
+  selection: D2D1_COLOR_F,
+  /// Fluent's elevation border runs from one colour at the top to another
+  /// at the bottom: lighter on top in dark mode, darker below in light.
+  border_top: D2D1_COLOR_F,
+  border_bottom: D2D1_COLOR_F,
+  clear_hover: D2D1_COLOR_F,
+}
+
+impl SearchColors {
+  fn new(light: bool) -> Self {
+    let white = |a| gfx::color(255, 255, 255, a);
+    let black = |a| gfx::color(0, 0, 0, a);
+    if light {
+      SearchColors {
+        fill: white(0.7),
+        fill_hover: white(0.85),
+        text: black(0.9),
+        caret: black(0.75),
+        icon: black(0.6),
+        placeholder: black(0.45),
+        selection: gfx::color(0, 120, 212, 0.3),
+        border_top: black(0.06),
+        border_bottom: black(0.16),
+        clear_hover: black(0.06),
+      }
+    } else {
+      SearchColors {
+        // Dark and translucent over the blurred backdrop, like Windows'
+        // dark mode acrylic.
+        fill: gfx::color(28, 28, 32, 0.6),
+        fill_hover: gfx::color(44, 44, 50, 0.6),
+        text: white(0.95),
+        caret: white(0.75),
+        icon: white(0.6),
+        placeholder: white(0.35),
+        selection: gfx::color(0, 120, 212, 0.7),
+        border_top: white(0.16),
+        border_bottom: white(0.05),
+        clear_hover: white(0.08),
+      }
+    }
   }
 }
 
