@@ -45,13 +45,13 @@ thread_local! {
 
 /// Returns the best icon for `hwnd` at `size` pixels square.
 pub fn load(hwnd: HWND, size: i32) -> Option<Rc<Icon>> {
-  for source in [
-    app_id(hwnd).map(|id| format!("shell:AppsFolder\\{id}")),
-    exe_path(hwnd),
-  ]
-  .into_iter()
-  .flatten()
-  {
+  // Looked up in turn, so a window found by its app ID isn't asked for its
+  // executable as well.
+  let sources: [fn(HWND) -> Option<String>; 2] = [
+    |hwnd| app_id(hwnd).map(|id| format!("shell:AppsFolder\\{id}")),
+    exe_path,
+  ];
+  for source in sources.into_iter().filter_map(|source| source(hwnd)) {
     let key = (source, size);
     let cached = CACHE.with_borrow(|c| c.get(&key).cloned());
     let icon = match cached {
