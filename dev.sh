@@ -26,6 +26,24 @@ CARGO_TARGET_DIR is set.
 EOF
 }
 
+# Windows programs start in the Windows session of the interop socket named
+# by WSL_INTEROP. A shell without one (e.g. not started from a Windows
+# terminal) falls back to the WSL service's, in session 0, where there is no
+# desktop for vista to open on or take a hotkey from. Borrow the socket of an
+# interactive session's terminal instead, if there is one.
+interactive() {
+  (cd /mnt/c && timeout 10 powershell.exe -NoProfile -Command \
+    'exit [int](-not [Environment]::UserInteractive)' < /dev/null > /dev/null 2>&1)
+}
+if [[ -z ${WSL_INTEROP:-} || ! -S $WSL_INTEROP ]]; then
+  for socket in $(ls -t /run/WSL/*_interop 2> /dev/null); do
+    if WSL_INTEROP=$socket interactive; then
+      export WSL_INTEROP=$socket
+      break
+    fi
+  done
+fi
+
 # Build on the Windows drive: building into \\wsl.localhost is slow and hits
 # file-locking issues. WSLENV passes the variable through to cargo.exe.
 if [[ -z ${CARGO_TARGET_DIR:-} ]]; then
@@ -131,6 +149,12 @@ case $command in
     exe_path "$@"
     ;;
   start)
+    # Before stopping a copy that is running where this one couldn't.
+    if ! interactive; then
+      echo "This shell's Windows session has no desktop, so vista can't start from it." >&2
+      echo "Run this from a terminal opened on the Windows desktop." >&2
+      exit 1
+    fi
     stop_running
     cargo.exe build "$@"
     if $admin; then
