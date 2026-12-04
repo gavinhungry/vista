@@ -97,6 +97,42 @@ impl Field {
     self.insert(&[]);
   }
 
+  /// Puts the caret at `pos` (a UTF-16 offset, as from hit-testing),
+  /// extending the selection if `extend`. Never lands inside a surrogate
+  /// pair.
+  pub fn set_caret(&mut self, pos: usize, extend: bool) {
+    let mut pos = pos.min(self.text.len());
+    if pos > 0 && pos < self.text.len() && is_low_surrogate(self.text[pos]) {
+      pos -= 1;
+    }
+    self.caret = pos;
+    if !extend {
+      self.anchor = pos;
+    }
+  }
+
+  /// Selects the word at `pos`, or the run of spaces if it's between words,
+  /// as double-clicking does.
+  pub fn select_word_at(&mut self, pos: usize) {
+    let t = &self.text;
+    if t.is_empty() {
+      return;
+    }
+    // The character at `pos`, or the last one when past the end.
+    let at = pos.min(t.len() - 1);
+    let space = is_space(t[at]);
+    let mut start = at;
+    while start > 0 && is_space(t[start - 1]) == space {
+      start -= 1;
+    }
+    let mut end = at + 1;
+    while end < t.len() && is_space(t[end]) == space {
+      end += 1;
+    }
+    self.anchor = start;
+    self.caret = end;
+  }
+
   /// Moves the caret, extending the selection if `extend`. Without it, Left
   /// and Right collapse a selection to its start or end.
   pub fn move_caret(&mut self, motion: Motion, extend: bool) {
@@ -266,5 +302,39 @@ mod tests {
     f.move_caret(Motion::Left, false);
     f.move_caret(Motion::Home, true);
     assert_eq!(f.selection(), (0, 2));
+  }
+
+  #[test]
+  fn click_places_caret_and_shift_click_extends() {
+    let mut f = field("hello world");
+    f.set_caret(3, false);
+    assert_eq!((f.caret(), f.selection()), (3, (3, 3)));
+    f.set_caret(8, true);
+    assert_eq!(f.selection(), (3, 8));
+    // Dragging back past the anchor selects the other way.
+    f.set_caret(1, true);
+    assert_eq!(f.selection(), (1, 3));
+    f.set_caret(100, false);
+    assert_eq!(f.caret(), 11);
+  }
+
+  #[test]
+  fn caret_never_splits_a_surrogate_pair() {
+    let mut f = field("a😀b");
+    f.set_caret(2, false);
+    assert_eq!(f.caret(), 1);
+  }
+
+  #[test]
+  fn double_click_selects_word_or_spaces() {
+    let mut f = field("one two  three");
+    f.select_word_at(5);
+    assert_eq!(f.selection(), (4, 7));
+    f.select_word_at(7);
+    assert_eq!(f.selection(), (7, 9));
+    f.select_word_at(14);
+    assert_eq!(f.selection(), (9, 14));
+    typed(&mut f, "four");
+    assert_eq!(f.text(), "one two  four");
   }
 }

@@ -37,23 +37,24 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
   GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-  SendInput, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_A, VK_CONTROL,
-  VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
-  VK_TAB, VK_UP,
+  ReleaseCapture, SendInput, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+  VIRTUAL_KEY, VK_A, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU,
+  VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-  CHILDID_SELF, CreateWindowExW, DefWindowProcW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-  EVENT_OBJECT_SHOW, GA_ROOTOWNER, GetAncestor, GetCaretBlinkTime, GetCursorPos, GetSystemMetrics,
-  GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-  IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW,
-  PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-  SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-  SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE,
-  WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-  WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-  WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+  CHILDID_SELF, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, EVENT_OBJECT_DESTROY,
+  EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, GA_ROOTOWNER, GetAncestor, GetCaretBlinkTime, GetCursorPos,
+  GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+  IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
+  OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+  SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+  SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+  WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+  WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+  WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+  WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
 
 use crate::corners;
@@ -291,6 +292,9 @@ struct Overlay {
   caret_on: bool,
   /// Which part of the search box the mouse is over.
   search_hover: SearchHit,
+  /// Set while the mouse button is held after pressing in the search box,
+  /// to select text by dragging.
+  dragging: bool,
 }
 
 thread_local! {
@@ -315,6 +319,8 @@ pub fn create() -> Result<()> {
     let class = w!("vista.overlay");
     let wc = WNDCLASSW {
       lpfnWndProc: Some(wndproc),
+      // For double-click to select a word in the search box.
+      style: CS_DBLCLKS,
       hInstance: instance.into(),
       lpszClassName: class,
       hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -369,6 +375,7 @@ pub fn create() -> Result<()> {
       backdrop_offset: (0.0, 0.0),
       caret_on: true,
       search_hover: SearchHit::Outside,
+      dragging: false,
       scene: None,
       slots: Vec::new(),
       openness: 0.0,
@@ -730,6 +737,50 @@ fn search_hit(o: &Overlay, x: f32, y: f32) -> SearchHit {
   }
 }
 
+/// Where the search box's text starts, after the search glyph, in pill
+/// coordinates.
+fn search_text_left(dpi: u32) -> f32 {
+  (scale(dpi, SEARCH_PADDING) + scale(dpi, SEARCH_FONT) + scale(dpi, 10)) as f32
+}
+
+/// The text position (a UTF-16 offset) nearest client x-coordinate `x` in
+/// the search box, as clicking there would put the caret.
+fn search_pos_at(o: &Overlay, x: f32) -> usize {
+  let (Some(scene), Some(sb)) = (&o.scene, &o.search) else {
+    return 0;
+  };
+  if o.field.is_empty() {
+    return 0;
+  }
+  let dpi = unsafe { GetDpiForWindow(o.hwnd) };
+  let local = x - sb.left - search_text_left(dpi) + sb.scroll.get();
+  let Ok(st) = search_text(&scene.gfx, dpi, sb.height, &o.field) else {
+    return o.field.caret();
+  };
+  let mut trailing = BOOL(0);
+  let mut inside = BOOL(0);
+  let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+  let hit = unsafe {
+    st.layout.HitTestPoint(
+      local,
+      sb.height / 2.0,
+      &mut trailing,
+      &mut inside,
+      &mut metrics,
+    )
+  };
+  if hit.is_err() {
+    return o.field.caret();
+  }
+  // A hit on a character's right half puts the caret after it.
+  metrics.textPosition as usize
+    + if trailing.as_bool() {
+      metrics.length as usize
+    } else {
+      0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_search_box(
   gfx: &Gfx,
@@ -886,7 +937,7 @@ fn draw_search_box(
       button.left - d(4)
     };
 
-    let left = pad + glyph_size + d(10);
+    let left = search_text_left(dpi);
     let caret_w = stroke;
     let avail = right - left - caret_w;
     let st = search_text(gfx, dpi, h, field)?;
@@ -1671,6 +1722,59 @@ fn hand_off(target: HWND, topmost: bool) {
   }
 }
 
+/// A press in the search box's text puts the caret there (Shift extends the
+/// selection) and starts a drag to select. Returns whether it did.
+fn on_button_down(lparam: LPARAM) -> bool {
+  let x = (lparam.0 & 0xFFFF) as i16 as f32;
+  let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+  let started = with(|o| {
+    if o.handing_off || search_hit(o, x, y) != SearchHit::Box {
+      return false;
+    }
+    let pos = search_pos_at(o, x);
+    o.field.set_caret(pos, key_down(VK_SHIFT));
+    set_highlight(o, None);
+    reset_blink(o);
+    o.dragging = true;
+    refresh_search(o);
+    true
+  });
+  if started {
+    // SetCapture can send messages to wndproc, so no borrow is held.
+    unsafe {
+      SetCapture(with(|o| o.hwnd));
+    }
+  }
+  started
+}
+
+/// Ends a drag-to-select; returns whether one was in progress.
+fn end_drag() -> bool {
+  let was = with(|o| std::mem::replace(&mut o.dragging, false));
+  if was {
+    unsafe {
+      let _ = ReleaseCapture();
+    }
+  }
+  was
+}
+
+/// A double-click in the search box's text selects the word under it.
+fn on_double_click(lparam: LPARAM) {
+  let x = (lparam.0 & 0xFFFF) as i16 as f32;
+  let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+  with(|o| {
+    if o.handing_off || search_hit(o, x, y) != SearchHit::Box {
+      return;
+    }
+    let pos = search_pos_at(o, x);
+    o.field.select_word_at(pos);
+    set_highlight(o, None);
+    reset_blink(o);
+    refresh_search(o);
+  });
+}
+
 fn on_click(lparam: LPARAM) {
   let x = (lparam.0 & 0xFFFF) as i16 as f32;
   let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -1839,6 +1943,13 @@ fn on_mouse_move() {
       let mut client = pt;
       unsafe {
         let _ = ScreenToClient(o.hwnd, &mut client);
+      }
+      // Dragging from the search box selects text, wherever the mouse goes.
+      if o.dragging {
+        let pos = search_pos_at(o, client.x as f32);
+        o.field.set_caret(pos, true);
+        reset_blink(o);
+        refresh_search(o);
       }
       let hit = search_hit(o, client.x as f32, client.y as f32);
       if hit != o.search_hover {
@@ -2393,8 +2504,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
       });
       LRESULT(0)
     }
+    WM_LBUTTONDOWN => {
+      on_button_down(lparam);
+      LRESULT(0)
+    }
+    WM_LBUTTONDBLCLK => {
+      on_double_click(lparam);
+      LRESULT(0)
+    }
     WM_LBUTTONUP => {
-      on_click(lparam);
+      // A press in the search box was handled on the way down.
+      if !end_drag() {
+        on_click(lparam);
+      }
+      LRESULT(0)
+    }
+    WM_CAPTURECHANGED => {
+      with(|o| o.dragging = false);
       LRESULT(0)
     }
     WM_MBUTTONUP => {
