@@ -654,7 +654,9 @@ fn make_card(scene: &Scene, dpi: u32, window: &WindowInfo, to: RectF) -> Result<
   unsafe {
     frame.SetContent(&frame_surface)?;
     face.SetContent(&face_surface)?;
-    scene.cards.AddVisual(&frame, true, None)?;
+    // On top of the other cards: with no reference visual, insertAbove =
+    // false means above all siblings (true would mean below them).
+    scene.cards.AddVisual(&frame, false, None)?;
     scene.cards.AddVisual(&face, true, &frame)?;
   }
   Ok(Content::Card(Card {
