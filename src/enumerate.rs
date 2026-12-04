@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
   DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -10,11 +10,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-  EnumChildWindows, EnumWindows, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GetClassLongPtrW,
-  GetClassNameW, GetShellWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-  GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL2, IsIconic,
-  IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WINDOWPLACEMENT, WM_GETICON,
-  WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+  EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetShellWindow, GetWindow,
+  GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+  IsIconic, IsWindowVisible, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -91,7 +89,6 @@ pub struct WindowInfo {
   /// Screen rect of the visible frame. For minimized windows, the restored
   /// position.
   pub rect: Rect,
-  pub icon: HICON,
   pub minimized: bool,
   /// Always on top.
   pub topmost: bool,
@@ -266,33 +263,6 @@ fn restored_rect(hwnd: HWND, monitor: &Monitor) -> Option<Rect> {
   })
 }
 
-fn icon(hwnd: HWND) -> HICON {
-  unsafe {
-    for kind in [ICON_BIG, ICON_SMALL2] {
-      let mut result = 0usize;
-      let ok = SendMessageTimeoutW(
-        hwnd,
-        WM_GETICON,
-        WPARAM(kind as usize),
-        LPARAM(0),
-        SMTO_ABORTIFHUNG | SMTO_BLOCK,
-        50,
-        Some(&mut result),
-      );
-      if ok.0 != 0 && result != 0 {
-        return HICON(result as _);
-      }
-    }
-    for index in [GCLP_HICON, GCLP_HICONSM] {
-      let h = GetClassLongPtrW(hwnd, index);
-      if h != 0 {
-        return HICON(h as _);
-      }
-    }
-  }
-  HICON::default()
-}
-
 pub fn process_id(hwnd: HWND) -> u32 {
   let mut pid = 0;
   unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -435,11 +405,6 @@ fn inspect(hwnd: HWND, ctx: &Ctx) -> Result<Entry, &'static str> {
           String::new()
         },
         rect,
-        icon: if ctx.metadata {
-          icon(hwnd)
-        } else {
-          HICON::default()
-        },
         minimized,
         topmost: ex & WS_EX_TOPMOST.0 != 0,
       }),
@@ -545,7 +510,7 @@ pub fn enumerate(
   }
   for w in &ctx.inventory.windows {
     crate::log!(
-      "  {:08X} {:?} ({}) {}x{} at ({}, {}){}{}{}",
+      "  {:08X} {:?} ({}) {}x{} at ({}, {}){}{}",
       w.hwnd.0 as usize,
       w.title,
       w.process,
@@ -555,11 +520,6 @@ pub fn enumerate(
       w.rect.top,
       if w.minimized { " [minimized]" } else { "" },
       if w.topmost { " [topmost]" } else { "" },
-      if w.icon.is_invalid() {
-        " [no icon]"
-      } else {
-        ""
-      },
     );
   }
   ctx.inventory
@@ -601,7 +561,6 @@ mod tests {
         rect: frame,
         title: String::new(),
         process: String::new(),
-        icon: HICON::default(),
         minimized,
         topmost: false,
       }),

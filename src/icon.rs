@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{CloseHandle, HWND, SIZE};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
   BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
   DeleteDC, DeleteObject, GetDIBits, HBITMAP, SelectObject,
@@ -25,7 +25,8 @@ use windows::Win32::UI::Shell::{
   IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-  DI_NORMAL, DrawIconEx, GetWindowThreadProcessId, HICON,
+  DI_NORMAL, DrawIconEx, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetWindowThreadProcessId,
+  HICON, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_GETICON,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -43,7 +44,7 @@ thread_local! {
 }
 
 /// Returns the best icon for `hwnd` at `size` pixels square.
-pub fn load(hwnd: HWND, fallback: HICON, size: i32) -> Option<Rc<Icon>> {
+pub fn load(hwnd: HWND, size: i32) -> Option<Rc<Icon>> {
   for source in [
     app_id(hwnd).map(|id| format!("shell:AppsFolder\\{id}")),
     exe_path(hwnd),
@@ -68,7 +69,36 @@ pub fn load(hwnd: HWND, fallback: HICON, size: i32) -> Option<Rc<Icon>> {
       return icon;
     }
   }
-  from_hicon(fallback, size).map(Rc::new)
+  from_hicon(window_icon(hwnd), size).map(Rc::new)
+}
+
+// WM_GETICON waits on the app's UI thread. Only ask when the minimized
+// card actually needs the fallback.
+fn window_icon(hwnd: HWND) -> HICON {
+  unsafe {
+    for kind in [ICON_BIG, ICON_SMALL2] {
+      let mut result = 0usize;
+      let ok = SendMessageTimeoutW(
+        hwnd,
+        WM_GETICON,
+        WPARAM(kind as usize),
+        LPARAM(0),
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        50,
+        Some(&mut result),
+      );
+      if ok.0 != 0 && result != 0 {
+        return HICON(result as _);
+      }
+    }
+    for index in [GCLP_HICON, GCLP_HICONSM] {
+      let h = GetClassLongPtrW(hwnd, index);
+      if h != 0 {
+        return HICON(h as _);
+      }
+    }
+  }
+  HICON::default()
 }
 
 fn app_id(hwnd: HWND) -> Option<String> {

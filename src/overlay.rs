@@ -695,7 +695,7 @@ fn draw_card_face(
     let gap = d(8);
     let icon_size = card_icon_size(dpi, size);
     let top = ((h - (icon_size as f32 + gap + text_h)) / 2.0).round();
-    if let Some(icon) = icon::load(window.hwnd, window.icon, icon_size) {
+    if let Some(icon) = icon::load(window.hwnd, icon_size) {
       let bitmap = gfx.bitmap_from_pixels(icon.size, icon.size, &icon.pixels)?;
       let left = ((w - icon.size as f32) / 2.0).round();
       dc.DrawBitmap(
