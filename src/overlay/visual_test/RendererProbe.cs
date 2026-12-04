@@ -4,6 +4,7 @@
 // To drive Vista's real overview in both preview modes:
 // $test = cargo test --no-run --message-format=json | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.profile.test -and $_.executable }
 // & "$env:TEMP\RendererProbe.exe" --overview $test.executable
+// Use --hosted-close instead to exercise the close-recovery prototype.
 // Run on the interactive desktop with at least one desktop icon unobscured.
 // Exit 0 means the shell, stack and first-frame checks passed; the exterior
 // shadow is a separate measurement. Only numeric results leave the process.
@@ -398,7 +399,58 @@ class RendererProbe {
 
   [STAThread]
   static int Main(string[] args) {
+    if (args.Length == 2 && args[0] == "--hosted-close") return HostedClose(args[1]);
     try { return args.Length == 2 && args[0] == "--overview" ? Overview(args[1]) : Run(); }
     catch (Exception e) { Console.Error.WriteLine(e); return 1; }
+  }
+
+  sealed class CloseFixture : Form {
+    readonly string behavior;
+    public bool answered;
+    public CloseFixture(string behavior) { this.behavior = behavior; Text = "Vista close fixture"; }
+    protected override void WndProc(ref Message m) {
+      if (m.Msg == 0x10 && behavior == "ignore") return;
+      base.WndProc(ref m);
+    }
+    protected override void OnFormClosing(FormClosingEventArgs e) {
+      if (behavior == "delay" || behavior == "slow-prompt") System.Threading.Thread.Sleep(600);
+      if (behavior.EndsWith("prompt")) {
+        using (var dialog = new Form { Text = "Vista save fixture" })
+        using (var button = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel })
+        using (var timeout = new Timer { Interval = 6000 }) {
+          dialog.Controls.Add(button);
+          dialog.AcceptButton = button;
+          timeout.Tick += delegate { dialog.Close(); };
+          timeout.Start();
+          answered = dialog.ShowDialog(this) == DialogResult.Cancel;
+        }
+      }
+      e.Cancel = true;
+      base.OnFormClosing(e);
+    }
+  }
+
+  static int HostedClose(string exe) {
+    foreach (var behavior in new[] { "cancel", "ignore", "delay", "prompt", "slow-prompt", "exit" }) {
+      using (var form = new CloseFixture(behavior)) {
+        form.Show();
+        Present();
+        var start = new ProcessStartInfo(exe, "--ignored --exact overlay::visual_test::hosted_close_recovery --nocapture");
+        start.UseShellExecute = false;
+        start.EnvironmentVariables["VISTA_PROBE_OWNER"] = form.Handle.ToInt64().ToString();
+        start.EnvironmentVariables["VISTA_PROBE_BEHAVIOR"] = behavior;
+        using (var child = Process.Start(start)) {
+          var time = Stopwatch.StartNew();
+          while (!child.HasExited) {
+            Application.DoEvents();
+            if (time.ElapsedMilliseconds > 20000) { child.Kill(); throw new TimeoutException(); }
+            child.WaitForExit(3);
+          }
+          if (child.ExitCode != 0) return child.ExitCode;
+          if (behavior.EndsWith("prompt") && !form.answered) throw new InvalidOperationException("Prompt did not accept Cancel");
+        }
+      }
+    }
+    return 0;
   }
 }

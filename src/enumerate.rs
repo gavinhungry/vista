@@ -195,7 +195,7 @@ impl Surface {
   }
 }
 
-fn class_name(hwnd: HWND) -> String {
+pub fn class_name(hwnd: HWND) -> String {
   let mut buf = [0u16; 256];
   let n = unsafe { GetClassNameW(hwnd, &mut buf) };
   String::from_utf16_lossy(&buf[..n.max(0) as usize])

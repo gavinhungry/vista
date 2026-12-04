@@ -334,3 +334,183 @@ fn overview() {
   );
   finish_close();
 }
+#[test]
+#[ignore = "requires RendererProbe --hosted-close"]
+fn hosted_close_recovery() {
+  use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
+  let hwnd = HWND(
+    std::env::var("VISTA_PROBE_OWNER")
+      .unwrap()
+      .parse::<isize>()
+      .unwrap() as _,
+  );
+  let behavior = std::env::var("VISTA_PROBE_BEHAVIOR").unwrap();
+  unsafe {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap();
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+  }
+  assert_eq!(enumerate::title(hwnd), "Vista close fixture");
+  let frame = enumerate::frame_bounds(hwnd).unwrap();
+  create().unwrap();
+  prepare_backdrop();
+  show(true, true, Previews::Capture);
+  settle();
+  let (hwnd, pid, native_host) = with(|o| {
+    let i = o.slots.iter().position(|s| s.window.hwnd == hwnd).unwrap();
+    watch_close(o, i).unwrap()
+  });
+  assert!(!native_host);
+  request_close(hwnd, pid, true); // Exercise the hosted branch on a controllable owner.
+  assert!(hosted_close::pending(hwnd));
+  if behavior == "exit" {
+    shutdown();
+  }
+  let start = Instant::now();
+  let mut prompt_answered = false;
+  let mut cycles = 0;
+  while start.elapsed() < Duration::from_millis(1200) {
+    pump();
+    if is_animating() {
+      tick();
+    }
+    present();
+    cycles += 1;
+    if behavior.ends_with("prompt")
+      && !prompt_answered
+      && let Ok(dialog) = unsafe { FindWindowW(None, w!("Vista save fixture")) }
+      && unsafe { GetForegroundWindow() } == dialog
+      && !is_visible()
+    {
+      // Send Enter to the active dialog's default button, just like a user.
+      use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
+      unsafe {
+        PostMessageW(Some(dialog), WM_KEYDOWN, WPARAM(13), LPARAM(0)).unwrap();
+        PostMessageW(Some(dialog), WM_KEYUP, WPARAM(13), LPARAM(0)).unwrap();
+      }
+      prompt_answered = true;
+    }
+  }
+  let stayed_open = is_visible();
+  let selectable = with(|o| {
+    let Some(i) = o.slots.iter().position(|s| s.window.hwnd == hwnd) else {
+      return false;
+    };
+    let r = slot_rect(o, &o.slots[i], o.openness);
+    hit_test(o, r.left + r.width / 2.0, r.top + r.height / 2.0) == Some(i)
+  });
+  let recovered = !hosted_close::pending(hwnd) && unsafe { IsWindowVisible(hwnd).as_bool() };
+  finish_close();
+  assert!(cycles > 10);
+  assert!(recovered, "owner did not recover before test cleanup");
+  assert_eq!(enumerate::frame_bounds(hwnd).unwrap(), frame);
+  if behavior.ends_with("prompt") {
+    assert!(
+      prompt_answered
+        && !stayed_open
+        && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd).as_bool() }
+    );
+  } else if behavior != "exit" {
+    assert!(stayed_open && selectable);
+  } else {
+    assert!(!stayed_open);
+  }
+  println!("recovered {behavior}: {cycles} UI refreshes, original bounds {frame:?}");
+}
+
+#[test]
+#[ignore = "requires interactive desktop and a disposable Calculator HWND"]
+fn calculator_close() {
+  let hwnd = HWND(
+    std::env::var("VISTA_PROBE_CALCULATOR")
+      .unwrap()
+      .parse::<isize>()
+      .unwrap() as _,
+  );
+  unsafe {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap();
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+  }
+  let window = enumerate::window(hwnd, false).unwrap();
+  assert_eq!(window.title, "Calculator");
+  // Put this disposable instance partly under the grid's left padding so
+  // its real client remains observable with any number of other app slots.
+  let work = enumerate::primary_monitor().work;
+  unsafe {
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOSIZE, SetWindowPos};
+    SetWindowPos(
+      hwnd,
+      None,
+      work.left,
+      work.top + 150,
+      0,
+      0,
+      SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+    )
+    .unwrap();
+  }
+  create().unwrap();
+  prepare_backdrop();
+  show(true, true, Previews::Capture);
+  settle();
+  let r = enumerate::frame_bounds(hwnd).unwrap();
+  // Sample inside the original client but away from any preview, including
+  // its rounded corners, both before and throughout the grid relayout.
+  let covered = |o: &Overlay, x: i32, y: i32| {
+    o.slots.iter().any(|s| {
+      let r = slot_rect(o, s, o.openness).grown(22.0);
+      let x = (x - o.work.left) as f32;
+      let y = (y - o.work.top) as f32;
+      x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height
+    })
+  };
+  let mut points = vec![];
+  for x in [r.left + 4, r.left + 8, r.left + 12] {
+    for j in 1..6 {
+      let y = r.top + r.height() * j / 6;
+      if !with(|o| covered(o, x, y)) {
+        points.push((x, y, pixel(x, y)));
+      }
+    }
+  }
+  assert!(!points.is_empty(), "no unobscured test pixels");
+  println!("cal rect {r:?}, sampled {} points", points.len());
+  on_middle_click(slot_center(hwnd));
+  assert!(
+    hosted_close::pending(hwnd),
+    "hosted workaround was not exercised"
+  );
+  let mut changes = Vec::new();
+  let start = Instant::now();
+  while start.elapsed() < Duration::from_millis(750) {
+    pump();
+    if is_animating() {
+      tick();
+    }
+    present();
+    for &(x, y, bg) in &points {
+      if !with(|o| covered(o, x, y)) {
+        let p = pixel(x, y);
+        changes.push((p, bg));
+      }
+    }
+  }
+  let different = changes
+    .iter()
+    .filter(|(a, b)| {
+      [0, 8, 16]
+        .into_iter()
+        .any(|s| ((a >> s) & 255u32).abs_diff((b >> s) & 255u32) > 12)
+    })
+    .count();
+  println!(
+    "Calculator: {different}/{} background samples changed",
+    changes.len()
+  );
+  assert!(is_visible() && with(|o| !o.slots.iter().any(|s| s.window.hwnd == hwnd)));
+  finish_close();
+  assert!(
+    !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() },
+    "Calculator was hidden but did not actually close"
+  );
+  assert_eq!(different, 0);
+}

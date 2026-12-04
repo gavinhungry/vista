@@ -44,9 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
   EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
   EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW,
   EVENT_OBJECT_UNCLOAKED, EndDeferWindowPos, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetCaretBlinkTime,
-  GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTCLIENT,
-  HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer,
-  LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN,
+  GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, HTCLIENT, HTTRANSPARENT,
+  HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW,
+  MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN,
   SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE,
   SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE,
   WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
@@ -70,6 +70,7 @@ use crate::timing::{self, Timing};
 use crate::transition::{self, Stack};
 use crate::wallpaper::{self, Backdrop};
 
+mod hosted_close;
 #[cfg(test)]
 mod visual_test;
 
@@ -231,6 +232,7 @@ struct Slot {
   lift: Fade,
   /// Set while waiting for the window to close after a middle-click.
   watch: Option<HWINEVENTHOOK>,
+  hosted_close: bool,
   /// Whether the window matches the filter query.
   visible: bool,
   /// Opacity from the filter, 0..1.
@@ -1655,6 +1657,7 @@ fn add_window(o: &mut Overlay, window: WindowInfo) {
     content,
     lift: Fade::default(),
     watch: None,
+    hosted_close: false,
     visible,
     shown: Fade::at(if visible { 1.0 } else { 0.0 }),
     radius,
@@ -1737,6 +1740,14 @@ fn on_any_window_event(o: &mut Overlay, event: u32, hwnd: HWND) {
   let index = o.slots.iter().position(|s| s.window.hwnd == hwnd);
   match event {
     EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {
+      // Our brief hide isn't the app accepting WM_CLOSE. Keep its slot and
+      // its dialog watch until it actually closes or becomes visible again.
+      if event != EVENT_OBJECT_DESTROY && hosted_close::pending(hwnd) {
+        return;
+      }
+      if event == EVENT_OBJECT_HIDE && unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return;
+      }
       if let Some(index) = index {
         log!("{:?} closed", o.slots[index].window.title);
         remove_slot(o, index);
@@ -1786,7 +1797,7 @@ fn retitle(o: &mut Overlay, index: usize) {
 /// Adds the windows that appeared at least `NEW_WINDOW_DELAY` ago, if
 /// they belong in the overview.
 fn on_new_windows() {
-  with(|o| {
+  let prompt = with(|o| {
     unsafe {
       let _ = KillTimer(Some(o.hwnd), NEW_WINDOWS_TIMER);
     }
@@ -1806,9 +1817,14 @@ fn on_new_windows() {
     }
     let closing = o.animation.as_ref().is_some_and(|a| a.to < 0.5);
     if closing || o.handing_off {
-      return;
+      return None;
     }
     for (hwnd, _) in due {
+      if o.slots.iter().any(|s| {
+        s.watch.is_some() && s.hosted_close && hosted_close::is_modal_for(s.window.hwnd, hwnd)
+      }) {
+        return Some(hwnd);
+      }
       if o.slots.iter().any(|s| s.window.hwnd == hwnd) {
         continue;
       }
@@ -1816,7 +1832,11 @@ fn on_new_windows() {
         add_window(o, window);
       }
     }
+    None
   });
+  if let Some(dialog) = prompt {
+    hand_off(dialog);
+  }
 }
 
 pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
@@ -1946,6 +1966,7 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
         content,
         lift: Fade::default(),
         watch: None,
+        hosted_close: false,
         visible: true,
         shown: Fade::at(1.0),
         radius: if window.minimized {
@@ -2364,8 +2385,17 @@ pub fn tick() {
   }
 }
 
+pub fn shutdown() {
+  if is_visible() {
+    finish_close();
+  } else {
+    hosted_close::restore_all();
+  }
+}
+
 /// Hides the overlay now and releases per-show resources.
 fn finish_close() {
+  hosted_close::restore_all();
   let pending = with(|o| o.pending_focus.take());
   if let Some((target, pid)) = pending
     && enumerate::process_id(target) == pid
@@ -2583,6 +2613,7 @@ fn activate(index: usize) {
 
 /// Gives `target` the foreground and closes the overlay around it.
 fn hand_off(target: HWND) {
+  hosted_close::restore_all();
   with(|o| {
     o.handing_off = true;
     o.pending_focus = Some((target, enumerate::process_id(target)));
@@ -2843,17 +2874,24 @@ fn on_mouse_move() {
   }
 }
 
-/// Asks the window in slot `index` to close, as its own close button would,
-/// and watches its process to see what happens: see `on_window_event`.
-fn request_close(o: &mut Overlay, index: usize) {
+/// Install the dialog watch before the close request can dispatch events.
+fn watch_close(o: &mut Overlay, index: usize) -> Option<(HWND, u32, bool)> {
   let slot = &mut o.slots[index];
-  if slot.watch.is_some() {
-    return;
-  }
   let hwnd = slot.window.hwnd;
-  let mut pid = 0;
+  let pid = slot.window.pid;
+  let hosted = !slot.window.minimized
+    && slot
+      .window
+      .process
+      .eq_ignore_ascii_case("ApplicationFrameHost")
+    && enumerate::class_name(hwnd) == "ApplicationFrameWindow";
+  if enumerate::process_id(hwnd) != pid || hosted_close::pending(hwnd) {
+    return None;
+  }
+  if slot.watch.is_some() {
+    return hosted.then_some((hwnd, pid, hosted));
+  }
   unsafe {
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
     let hook = SetWinEventHook(
       EVENT_OBJECT_DESTROY,
       EVENT_OBJECT_HIDE,
@@ -2865,13 +2903,44 @@ fn request_close(o: &mut Overlay, index: usize) {
     );
     if hook.is_invalid() {
       log!("SetWinEventHook for {:?} failed", slot.window.title);
-      return;
+      return None;
     }
     slot.watch = Some(hook);
     log!("closing {:?}", slot.window.title);
-    if let Err(e) = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) {
-      log!("WM_CLOSE to {:?} failed: {e}", slot.window.title);
-    }
+    Some((hwnd, pid, hosted))
+  }
+}
+
+fn request_close(hwnd: HWND, pid: u32, hosted: bool) {
+  if enumerate::process_id(hwnd) != pid {
+    return;
+  }
+  if hosted && hosted_close::hide(hwnd, pid) {
+    with(|o| {
+      if let Some(slot) = o
+        .slots
+        .iter_mut()
+        .find(|s| s.window.hwnd == hwnd && s.window.pid == pid)
+      {
+        slot.hosted_close = true;
+      }
+    });
+  }
+  if let Err(e) = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+    log!("WM_CLOSE to {hwnd:?} failed: {e}");
+    hosted_close::undo(hwnd);
+    with(|o| {
+      if let Some(slot) = o
+        .slots
+        .iter_mut()
+        .find(|s| s.window.hwnd == hwnd && s.window.pid == pid)
+        && let Some(hook) = slot.watch.take()
+      {
+        unsafe {
+          let _ = UnhookWinEvent(hook);
+        }
+      }
+    });
   }
 }
 
@@ -3333,14 +3402,16 @@ enum KeyAction {
 fn on_middle_click(lparam: LPARAM) {
   let x = (lparam.0 & 0xFFFF) as i16 as f32;
   let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-  with(|o| {
+  let target = with(|o| {
     if o.handing_off || o.animation.is_some() {
-      return;
+      return None;
     }
-    if let Some(index) = hit_test(o, x, y) {
-      request_close(o, index);
-    }
+    let index = hit_test(o, x, y)?;
+    watch_close(o, index)
   });
+  if let Some((hwnd, pid, hosted)) = target {
+    request_close(hwnd, pid, hosted);
+  }
 }
 
 /// Arrow over the backdrop and the search box's clear button, text cursor
@@ -3383,6 +3454,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     WM_KEYDOWN if on_key(VIRTUAL_KEY(wparam.0 as u16)) => LRESULT(0),
     WM_TIMER if wparam.0 == CARET_TIMER => {
       on_blink();
+      LRESULT(0)
+    }
+    WM_TIMER if wparam.0 == hosted_close::TIMER => {
+      hosted_close::recover(hwnd);
       LRESULT(0)
     }
     WM_PENDING_EVENTS => {

@@ -278,6 +278,7 @@ fn main() {
     let _ = PostMessageW(Some(hwnd), WM_PREPARE_BACKDROP, WPARAM(0), LPARAM(0));
 
     run_message_loop();
+    overlay::shutdown();
   }
   log!("vista exiting");
 }
