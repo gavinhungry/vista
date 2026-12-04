@@ -700,7 +700,8 @@ fn draw_search_box(
     dc.DrawText(
       &[0xE721],
       &glyph_format,
-      &gfx::rect_f(pad, 0.0, pad + glyph_size, h),
+      // Nudged down: the glyph sits high in its font's line box.
+      &gfx::rect_f(pad, d(1), pad + glyph_size, h + d(1)),
       &dim,
       D2D1_DRAW_TEXT_OPTIONS_NONE,
       DWRITE_MEASURING_MODE_NATURAL,
