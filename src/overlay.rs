@@ -774,6 +774,8 @@ struct SearchText {
   layout: IDWriteTextLayout,
   caret: f32,
   selection: (f32, f32),
+  /// Top and bottom of the line of text.
+  line: (f32, f32),
 }
 
 fn search_text(gfx: &Gfx, dpi: u32, h: f32, field: &Field) -> Result<SearchText> {
@@ -787,12 +789,15 @@ fn search_text(gfx: &Gfx, dpi: u32, h: f32, field: &Field) -> Result<SearchText>
     };
     // Wide enough that the text is never trimmed; it scrolls instead.
     let layout = gfx.dwrite.CreateTextLayout(&units, &format, 100_000.0, h)?;
-    let x_at = |pos: usize| -> Result<f32> {
+    let hit = |pos: usize| -> Result<(f32, DWRITE_HIT_TEST_METRICS)> {
       let (mut x, mut y) = (0.0, 0.0);
       let mut metrics = DWRITE_HIT_TEST_METRICS::default();
       layout.HitTestTextPosition(pos as u32, false, &mut x, &mut y, &mut metrics)?;
-      Ok(x)
+      Ok((x, metrics))
     };
+    let x_at = |pos: usize| -> Result<f32> { Ok(hit(pos)?.0) };
+    let (_, first) = hit(0)?;
+    let line = (first.top, first.top + first.height);
     let (caret, selection) = if field.is_empty() {
       (0.0, (0.0, 0.0))
     } else {
@@ -803,6 +808,7 @@ fn search_text(gfx: &Gfx, dpi: u32, h: f32, field: &Field) -> Result<SearchText>
       layout,
       caret,
       selection,
+      line,
     })
   }
 }
@@ -1070,8 +1076,7 @@ fn draw_search_box(
       D2D1_ANTIALIAS_MODE_ALIASED,
     );
     let (sel_start, sel_end) = st.selection;
-    let line_top = h * 0.25;
-    let line_bottom = h * 0.75;
+    let (line_top, line_bottom) = st.line;
     if focused && sel_end > sel_start {
       dc.FillRectangle(
         &gfx::rect_f(x + sel_start, line_top, x + sel_end, line_bottom),
@@ -1091,7 +1096,12 @@ fn draw_search_box(
     if focused && caret_on {
       let caret_x = (x + st.caret).round();
       dc.FillRectangle(
-        &gfx::rect_f(caret_x, h * 0.3, caret_x + caret_w, h * 0.7),
+        &gfx::rect_f(
+          caret_x,
+          line_top.round(),
+          caret_x + caret_w,
+          line_bottom.round(),
+        ),
         &caret,
       );
     }
