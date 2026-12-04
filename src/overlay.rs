@@ -35,15 +35,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
   CHILDID_SELF, CreateWindowExW, DefWindowProcW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-  EVENT_OBJECT_SHOW, GA_ROOTOWNER, GetAncestor, GetCursorPos, GetSystemMetrics, GetWindowRect,
-  GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-  IsWindowVisible, LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW,
-  SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-  SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
-  SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
-  WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-  WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-  WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+  EVENT_OBJECT_SHOW, GA_ROOTOWNER, GetAncestor, GetCaretBlinkTime, GetCursorPos, GetSystemMetrics,
+  GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+  IDC_HAND, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW,
+  RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+  SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
+  SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
+  WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+  WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+  WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result, w};
 use windows_numerics::{Matrix4x4, Vector2};
@@ -85,6 +85,9 @@ const SEARCH_PADDING: i32 = 14;
 const SEARCH_FONT: i32 = 14;
 const SEARCH_MARGIN: i32 = 24;
 const SEARCH_PLACEHOLDER: &str = "Type to filter windows";
+
+/// Timer that blinks the search box's caret.
+const CARET_TIMER: usize = 1;
 
 #[derive(Debug, Clone, Copy)]
 struct RectF {
@@ -258,6 +261,8 @@ struct Overlay {
   caps_hwnd: HWND,
   /// Where the backdrop is drawn, in client coordinates.
   backdrop_offset: (f32, f32),
+  /// Whether the blinking caret is currently shown.
+  caret_on: bool,
 }
 
 thread_local! {
@@ -334,6 +339,7 @@ pub fn create() -> Result<()> {
       hwnd,
       caps_hwnd,
       backdrop_offset: (0.0, 0.0),
+      caret_on: true,
       scene: None,
       slots: Vec::new(),
       openness: 0.0,
@@ -666,6 +672,7 @@ fn draw_search_box(
   h: f32,
   field: &Field,
   focused: bool,
+  caret_on: bool,
   scroll: &Cell<f32>,
 ) -> Result<()> {
   let d = |px: i32| scale(dpi, px) as f32;
@@ -676,6 +683,7 @@ fn draw_search_box(
     let fill = dc.CreateSolidColorBrush(&gfx::color(28, 28, 32, 0.6), None)?;
     let border = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.10), None)?;
     let text = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.95), None)?;
+    let caret = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.75), None)?;
     let dim = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.6), None)?;
     let placeholder = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.35), None)?;
     let selected = dc.CreateSolidColorBrush(&gfx::color(0, 120, 212, 0.7), None)?;
@@ -750,11 +758,11 @@ fn draw_search_box(
       },
       D2D1_DRAW_TEXT_OPTIONS_NONE,
     );
-    if focused {
+    if focused && caret_on {
       let caret_x = (x + st.caret).round();
       dc.FillRectangle(
-        &gfx::rect_f(caret_x, line_top, caret_x + caret_w, line_bottom),
-        &text,
+        &gfx::rect_f(caret_x, h * 0.3, caret_x + caret_w, h * 0.7),
+        &caret,
       );
     }
     dc.PopAxisAlignedClip();
@@ -777,12 +785,41 @@ fn draw_search(o: &Overlay) {
       search.height,
       &o.field,
       o.highlight.is_none(),
+      o.caret_on,
       &search.scroll,
     )
   });
   if let Err(e) = result {
     log!("drawing search box failed: {e}");
   }
+}
+
+/// Shows the caret and restarts its blink, as after typing or moving it.
+fn reset_blink(o: &mut Overlay) {
+  o.caret_on = true;
+  let blink = unsafe { GetCaretBlinkTime() };
+  // INFINITE (and 0) mean the user has turned blinking off.
+  if blink != 0 && blink != u32::MAX {
+    unsafe {
+      SetTimer(Some(o.hwnd), CARET_TIMER, blink, None);
+    }
+  }
+}
+
+/// The caret blink timer: toggles the caret while the box has focus.
+fn on_blink() {
+  with(|o| {
+    if o.highlight.is_some() || o.search.is_none() {
+      return;
+    }
+    o.caret_on = !o.caret_on;
+    draw_search(o);
+    if let Some(scene) = &o.scene {
+      unsafe {
+        let _ = scene.gfx.dcomp.Commit();
+      }
+    }
+  });
 }
 
 /// Creates the search box's surface at `rect`, in client coordinates.
@@ -1009,6 +1046,7 @@ pub fn show(include_minimized: bool, animate: bool) {
     o.high_surrogate = None;
     o.highlight = None;
     o.hovered = None;
+    reset_blink(o);
     // Nothing is hovered until the mouse actually moves.
     unsafe {
       let _ = GetCursorPos(&mut o.last_cursor);
@@ -1174,6 +1212,7 @@ fn finish_close() {
     }
   }
   unsafe {
+    let _ = KillTimer(Some(hwnd), CARET_TIMER);
     let _ = ShowWindow(caps_hwnd, SW_HIDE);
     let _ = ShowWindow(hwnd, SW_HIDE);
   }
@@ -1827,6 +1866,7 @@ fn on_char(unit: u16) {
     if o.handing_off || closing {
       return;
     }
+    reset_blink(o);
     // AltGr arrives as Ctrl+Alt and does type characters.
     let ctrl = key_down(VK_CONTROL) && !key_down(VK_MENU);
     if o.highlight.is_some() {
@@ -1877,6 +1917,7 @@ fn on_key(key: VIRTUAL_KEY) -> bool {
     if o.handing_off || closing {
       return Some(KeyAction::None);
     }
+    reset_blink(o);
     if key == VK_ESCAPE {
       // From a window, close outright; from the box, clear it first.
       if o.highlight.is_none() && !o.field.is_empty() {
@@ -1998,6 +2039,10 @@ extern "system" fn caps_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
   match msg {
     WM_KEYDOWN if on_key(VIRTUAL_KEY(wparam.0 as u16)) => LRESULT(0),
+    WM_TIMER if wparam.0 == CARET_TIMER => {
+      on_blink();
+      LRESULT(0)
+    }
     WM_CHAR => {
       on_char(wparam.0 as u16);
       LRESULT(0)
