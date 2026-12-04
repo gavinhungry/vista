@@ -16,6 +16,7 @@ mod transition;
 mod wallpaper;
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{
   ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
@@ -30,10 +31,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
   ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-  MB_ICONERROR, MB_ICONWARNING, MB_OK, MSG, MSGFLT_ALLOW, MessageBoxW, PM_REMOVE, PeekMessageW,
-  PostMessageW, PostQuitMessage, RegisterClassW, SPI_SETDESKWALLPAPER, TranslateMessage,
-  WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_QUIT, WM_SETTINGCHANGE,
-  WNDCLASSW, WS_OVERLAPPED,
+  MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MSGFLT_ALLOW,
+  MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+  SPI_SETDESKWALLPAPER, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
+  WM_HOTKEY, WM_QUIT, WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, w};
 
@@ -59,6 +60,31 @@ fn error_box(text: &str, warning: bool) {
   unsafe {
     MessageBoxW(None, &HSTRING::from(text), w!("Vista"), MB_OK | icon);
   }
+}
+
+/// Logs a panic and reports it; there's no console to print it to.
+fn report_panics() {
+  static REPORTED: AtomicBool = AtomicBool::new(false);
+  std::panic::set_hook(Box::new(|info| {
+    log!("{info}");
+    // A panic that reaches a window procedure can't unwind out of it, which
+    // raises a second panic that says only that; the first is the one to show.
+    if REPORTED.swap(true, Ordering::Relaxed) {
+      return;
+    }
+    let text = format!("Vista hit an internal error and has to close.\n\n{info}");
+    // From another thread, so that this one doesn't process messages, and
+    // re-enter whatever panicked, while the box is up.
+    let _ = std::thread::spawn(move || unsafe {
+      MessageBoxW(
+        None,
+        &HSTRING::from(text),
+        w!("Vista"),
+        MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND,
+      );
+    })
+    .join();
+  }));
 }
 
 fn register_hotkey(hwnd: HWND, hk: &Hotkey) {
@@ -198,6 +224,7 @@ fn main() {
 
   #[cfg(feature = "log")]
   log::init();
+  report_panics();
   log!(
     "vista {} starting ({})",
     env!("CARGO_PKG_VERSION"),
