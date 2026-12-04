@@ -127,10 +127,25 @@ fn overview() {
   }
   // Capture startup is serial and depends on the number of real desktop
   // windows. Wait for the fixture's actual handover rather than a fixed delay.
+  let stripe_line = with(|o| {
+    let slot = o.slots.iter().find(|s| s.window.hwnd == app).unwrap();
+    let grid = slot_rect(o, slot, 1.0);
+    let scale = grid.width / slot.from.width;
+    (
+      o.work.left + (grid.left + 8.0 * scale) as i32,
+      o.work.top + (grid.top + 102.0 * scale) as i32,
+      (165.0 * scale) as i32,
+    )
+  });
+  let line = || patch(stripe_line.0, stripe_line.1, stripe_line.2, 1);
+  let mut blend = Vec::new();
   let settled = Instant::now();
   loop {
     pump();
     present();
+    if mode == Previews::Capture {
+      blend.push(line());
+    }
     if mode != Previews::Capture || with(|o| o.stack.moving(app).is_some_and(|l| !l.visible())) {
       break;
     }
@@ -171,6 +186,24 @@ fn overview() {
   let r = enumerate::frame_bounds(app).unwrap();
   let pattern = || patch(r.left + 8, r.top + 85, 165, 38);
   if mode == Previews::Capture {
+    // At a stripe edge the soft thumbnail and the sharp capture disagree.
+    // Measure the intermediate displayed intensities at the strongest edge.
+    let first = &blend[0];
+    let last = blend.last().unwrap();
+    let red = |p: u32| (p & 255) as i32;
+    let i = (0..first.len())
+      .max_by_key(|&i| (red(first[i]) - red(last[i])).abs())
+      .unwrap();
+    let levels: Vec<_> = blend.iter().map(|s| red(s[i])).collect();
+    println!("displayed capture blend: {levels:?}");
+    let (lo, hi) = (
+      red(first[i]).min(red(last[i])),
+      red(first[i]).max(red(last[i])),
+    );
+    assert!(
+      hi - lo > 8 && levels.iter().any(|&v| v > lo + 2 && v < hi - 2),
+      "missing intermediate sharpness"
+    );
     // Prove the settled image comes from WGC: remove the capture visual
     // for two refreshes without touching its DWM registration.
     let (visual, device) = with(|o| {
@@ -192,13 +225,47 @@ fn overview() {
       0xff,
       "a second app image remains behind the capture"
     );
-    unsafe {
-      visual.SetOpacity2(1.0).unwrap();
-      device.Commit().unwrap();
-    }
+    // Simulate a late capture: give its slot back to DWM, then reattach
+    // the ready capture after all the others have already handed over.
+    let mut late = with(|o| {
+      let slot = o.slots.iter().find(|s| s.window.hwnd == app).unwrap();
+      let capture = slot.capture.take().unwrap();
+      apply(o, o.openness);
+      capture
+    });
     present();
+    present();
+    with(|o| {
+      late
+        .set_showing(&o.scene.as_ref().unwrap().gfx, false, true)
+        .unwrap();
+      let slot = o.slots.iter().find(|s| s.window.hwnd == app).unwrap();
+      slot.capture.replace(Some(late));
+      apply(o, o.openness);
+    });
+    let started = Instant::now();
+    loop {
+      present();
+      let v = red(line()[i]);
+      if v > lo + 2 && v < hi - 2 {
+        close();
+        present();
+        let next = red(line()[i]);
+        assert!(
+          (next - red(last[i])).abs() <= (v - red(last[i])).abs() + 2,
+          "close restarted the blend: {v} -> {next}"
+        );
+        assert!(with(|o| o.stack.moving(app).unwrap().visible()));
+        break;
+      }
+      assert!(
+        started.elapsed() < capture::BLEND + capture::HANDOVER,
+        "late capture didn't blend"
+      );
+    }
+  } else {
+    close();
   }
-  close();
   let mut landing = Vec::new();
   let mut landed = Vec::new();
   let mut probe_fallback = false;

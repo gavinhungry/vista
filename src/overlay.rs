@@ -369,10 +369,9 @@ struct Overlay {
   /// On an animated fresh open, the live thumbnails carry the movement.
   /// Start WGC only once we commit the settled grid.
   defer_captures: bool,
-  /// When captures began starting, and when they switched over from
-  /// thumbnails; see `capture_switch`.
+  /// Group readiness gate; individual captures still wait for safe stacking.
   capture_began: Option<Instant>,
-  captures_live_at: Cell<Option<Instant>>,
+  captures_live: Cell<bool>,
   /// Captures being started for windows that appeared while open.
   late_capture_rx: Vec<capture::Startup>,
   /// Watching every window while open, for ones appearing and closing; and
@@ -509,7 +508,7 @@ pub fn create() -> Result<()> {
       capture_start: None,
       defer_captures: false,
       capture_began: None,
-      captures_live_at: Cell::new(None),
+      captures_live: Cell::new(false),
       late_capture_rx: Vec::new(),
       window_hooks: Vec::new(),
       pending_windows: Vec::new(),
@@ -1378,29 +1377,15 @@ fn apply(o: &Overlay, openness: f32) {
   let Some(scene) = &o.scene else { return };
   o.stack.details(o.work, o.detail_alpha);
   let lift = scale(unsafe { GetDpiForWindow(o.hwnd) }, HOVER_LIFT) as f32;
-  let (live, handed_over) = capture_switch(o);
+  let live = capture_switch(o);
   let showing = captures_showing(o, openness, lift, live, false);
   // A popup can start overlapping halfway through close, long after the
   // first refresh. Keep a positioned backup under just those captures that
   // might have to give way before landing.
   let landing = (live && o.animation.as_ref().is_some_and(|a| a.to == 0.0))
     .then(|| captures_showing(o, openness, lift, live, true));
-  // Hiding thumbnails waits on the group, and on any late capture.
-  let late = o.slots.iter().zip(&showing).any(|(slot, &show)| {
-    show
-      && slot
-        .capture
-        .borrow()
-        .as_ref()
-        .is_some_and(|c| !c.handed_over())
-  });
-  if live && (!handed_over || late) && !o.handover_pending.get() {
-    o.handover_pending.set(true);
-    let ms = capture::HANDOVER.as_millis() as u32 + 10;
-    unsafe {
-      SetTimer(Some(o.hwnd), HANDOVER_TIMER, ms, None);
-    }
-  }
+  let mut newly_ready = false;
+  let mut waiting = false;
   unsafe {
     let _ = scene.blurred.SetOpacity2(openness);
     let _ = scene.tray_cover.SetOpacity2(1.0 - o.detail_alpha);
@@ -1415,17 +1400,17 @@ fn apply(o: &Overlay, openness: f32) {
           let opacity = shown.max(1.0 - openness);
           // A showing capture covers the thumbnail, which (with its corner
           // caps) is hidden once captures have shown for `HANDOVER`.
-          place_capture(scene, slot, r, opacity, show_capture);
+          newly_ready |= place_capture(scene, slot, r, opacity, show_capture, o.animate);
           // Each capture also needs to have shown for a moment itself, for
           // windows that appear after the rest have switched over.
-          let hide_thumbnail = show_capture
-            && landing.as_ref().is_none_or(|safe| safe[i])
-            && handed_over
-            && slot
-              .capture
-              .borrow()
-              .as_ref()
-              .is_some_and(|c| c.handed_over());
+          let complete = slot
+            .capture
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.handed_over());
+          waiting |= show_capture && opacity > 0.0 && !complete;
+          let hide_thumbnail =
+            show_capture && landing.as_ref().is_none_or(|safe| safe[i]) && complete;
           if let Some(layer) = o.stack.moving(slot.window.hwnd) {
             let mut screen = Rect::from(r.to_rect());
             screen.left += o.work.left;
@@ -1464,11 +1449,20 @@ fn apply(o: &Overlay, openness: f32) {
       }
     }
     let _ = scene.gfx.dcomp.Commit();
+    if waiting && !o.handover_pending.replace(true) {
+      let blend = if o.animate {
+        capture::BLEND
+      } else {
+        Duration::ZERO
+      };
+      let ms = (blend + capture::HANDOVER).as_millis() as u32 + 10;
+      SetTimer(Some(o.hwnd), HANDOVER_TIMER, ms, None);
+    }
   }
   // Captures may have just drawn their first frames; if that completes the
   // set, switch over now rather than waiting for the next update, which a
   // static window never sends.
-  if !live && capture_switch(o).0 {
+  if newly_ready && capture_switch(o) {
     apply(o, openness);
   }
 }
@@ -1477,11 +1471,19 @@ fn apply(o: &Overlay, openness: f32) {
 /// (rounded), so it's never resampled: it's only positioned, on whole
 /// pixels. Drawn even while hidden, so it's ready when shown. Shown only if
 /// `show`.
-fn place_capture(scene: &Scene, slot: &Slot, r: RectF, opacity: f32, show: bool) {
+fn place_capture(
+  scene: &Scene,
+  slot: &Slot,
+  r: RectF,
+  opacity: f32,
+  show: bool,
+  animate: bool,
+) -> bool {
   let mut capture = slot.capture.borrow_mut();
   let Some(capture) = capture.as_mut() else {
-    return;
+    return false;
   };
+  let ready = capture.ready();
   let size = (r.width.round() as i32, r.height.round() as i32);
   let scale = r.width / slot.window.rect.width().max(1) as f32;
   if let Err(e) = capture.draw(
@@ -1507,43 +1509,42 @@ fn place_capture(scene: &Scene, slot: &Slot, r: RectF, opacity: f32, show: bool)
     m42: r.top.round(),
     ..Default::default()
   };
-  let show = show && capture.ready();
+  let show = show && capture.ready() && opacity > 0.0;
   unsafe {
     let _ = capture.visual.SetTransform2(&m);
-    let visible = capture
+    let visible = capture.set_showing(&scene.gfx, show, animate).is_ok() && show;
+    if capture
       .visual
-      .SetOpacity2(if show { opacity } else { 0.0 })
-      .is_ok()
-      && show;
-    capture.set_showing(visible);
+      .SetOpacity2(if visible { opacity } else { 0.0 })
+      .is_err()
+    {
+      let _ = capture.set_showing(&scene.gfx, false, animate);
+    }
   }
+  !ready && capture.ready()
 }
 
-/// Whether captures are showing over their thumbnails yet, and whether
-/// they've been showing long enough to hide the thumbnails (`HANDOVER`).
+/// Whether ready captures may start blending over their thumbnails.
 ///
 /// They all switch over together, once every window's capture has a frame
 /// (or failed), or after `CAPTURE_WAIT`: captures are drawn above every
 /// thumbnail, so one showing while an overlapping window above it is still
 /// a thumbnail would cover that window.
-fn capture_switch(o: &Overlay) -> (bool, bool) {
+fn capture_switch(o: &Overlay) -> bool {
   let Some(began) = o.capture_began else {
-    return (false, false);
+    return false;
   };
-  if o.captures_live_at.get().is_none() {
+  if !o.captures_live.get() {
     let all_ready = o.capture_start.is_none()
       && o
         .slots
         .iter()
         .all(|s| s.capture.borrow().as_ref().is_none_or(|c| c.ready()));
     if all_ready || began.elapsed() >= CAPTURE_WAIT {
-      o.captures_live_at.set(Some(Instant::now()));
+      o.captures_live.set(true);
     }
   }
-  match o.captures_live_at.get() {
-    Some(t) => (true, t.elapsed() >= capture::HANDOVER),
-    None => (false, false),
-  }
+  o.captures_live.get()
 }
 
 /// Which slots show their capture rather than their thumbnail. A capture
@@ -1594,7 +1595,15 @@ fn captures_showing(
       && !above
         .iter()
         .any(|(a, index)| index.is_none_or(|upper| upper < i) && a.intersects(&r));
-    above.push((r, show[i].then_some(i)));
+    // While the upper capture blends, its DWM thumbnail must still be
+    // directly underneath it, not covered by a lower window's capture.
+    let covers = show[i]
+      && slot
+        .capture
+        .borrow()
+        .as_ref()
+        .is_some_and(|c| c.handed_over());
+    above.push((r, covers.then_some(i)));
   }
   show
 }
@@ -2137,7 +2146,7 @@ fn start_captures(o: &mut Overlay) {
   }
   o.capture_start = Some((Instant::now(), windows.len()));
   o.capture_began = Some(Instant::now());
-  o.captures_live_at.set(None);
+  o.captures_live.set(false);
   o.capture_rx = Some(capturer.start_all(windows, o.hwnd, WM_CAPTURES_STARTED, WM_CAPTURE_FRAMES));
 }
 
@@ -2218,27 +2227,32 @@ fn attach_capture(
   }) else {
     return Err(started);
   };
-  let visual = match scene.gfx.visual() {
-    Ok(visual) => visual,
+  // Slots are bottom-most first. Insert below the next capture, or above
+  // all siblings when there is no reference visual.
+  let above = o.slots[index + 1..]
+    .iter()
+    .find_map(|s| s.capture.borrow().as_ref().map(|c| c.visual.clone()));
+  let visuals = || -> Result<_> {
+    unsafe {
+      let visual = scene.gfx.visual()?;
+      let image = scene.gfx.visual()?;
+      visual.AddVisual(&image, false, None)?;
+      visual.SetOpacity2(0.0)?;
+      match &above {
+        Some(above) => scene.top.AddVisual(&visual, false, above)?,
+        None => scene.top.AddVisual(&visual, false, None)?,
+      }
+      Ok((visual, image))
+    }
+  };
+  let (visual, image) = match visuals() {
+    Ok(pair) => pair,
     Err(e) => {
       log!("capture visual failed: {e}");
       return Err(started);
     }
   };
-  // Slots are bottom-most first: go just below the next capture up, or on
-  // top if there's none. (With no reference visual, insertAbove = false
-  // means above all siblings.)
-  let above = o.slots[index + 1..]
-    .iter()
-    .find_map(|s| s.capture.borrow().as_ref().map(|c| c.visual.clone()));
-  unsafe {
-    let _ = match &above {
-      Some(above) => scene.top.AddVisual(&visual, false, above),
-      None => scene.top.AddVisual(&visual, false, None),
-    };
-    let _ = visual.SetOpacity2(0.0);
-  }
-  *o.slots[index].capture.borrow_mut() = Some(capture::Capture::new(started, visual));
+  *o.slots[index].capture.borrow_mut() = Some(capture::Capture::new(started, visual, image));
   Ok(())
 }
 
@@ -2613,7 +2627,7 @@ fn finish_close() {
     o.capture_start = None;
     o.defer_captures = false;
     o.capture_began = None;
-    o.captures_live_at.set(None);
+    o.captures_live.set(false);
     o.handover_pending.set(false);
     o.pending_windows.clear();
     stop_watching(&mut o.window_hooks);

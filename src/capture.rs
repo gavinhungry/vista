@@ -56,6 +56,7 @@ const BUFFERS: i32 = 2;
 /// paths, so hiding a thumbnail in the same update as showing its capture
 /// can leave a frame with neither: a flash.
 pub const HANDOVER: Duration = Duration::from_millis(100);
+pub const BLEND: Duration = Duration::from_millis(140);
 
 /// Set while a "new frames" message is waiting, so a busy window doesn't
 /// flood the message queue with them.
@@ -217,6 +218,9 @@ impl Drop for Started {
 pub struct Capture {
   started: Started,
   pub visual: IDCompositionVisual3,
+  // The parent positions and filters the slot. Animate the image separately
+  // so moving or dismissing the overview doesn't restart its opacity curve.
+  image: IDCompositionVisual3,
   surface: Option<IDCompositionSurface>,
   /// The newest frame, kept to redraw at a new size.
   last: Option<Direct3D11CaptureFrame>,
@@ -225,18 +229,25 @@ pub struct Capture {
   drawn_radius: f32,
   /// Start of the current uninterrupted period displayed over the thumbnail.
   shown_since: Option<Instant>,
+  blend_duration: Duration,
 }
 
 impl Capture {
-  pub fn new(started: Started, visual: IDCompositionVisual3) -> Capture {
+  pub fn new(
+    started: Started,
+    visual: IDCompositionVisual3,
+    image: IDCompositionVisual3,
+  ) -> Capture {
     Capture {
       started,
       visual,
+      image,
       surface: None,
       last: None,
       drawn: (0, 0),
       drawn_radius: 0.0,
       shown_since: None,
+      blend_duration: Duration::ZERO,
     }
   }
 
@@ -245,18 +256,32 @@ impl Capture {
     self.surface.is_some()
   }
 
-  pub fn set_showing(&mut self, show: bool) {
-    if show {
-      self.shown_since.get_or_insert_with(Instant::now);
-    } else {
+  pub fn set_showing(&mut self, gfx: &Gfx, show: bool, animate: bool) -> Result<()> {
+    if !show {
       self.shown_since = None;
+    } else if self.shown_since.is_none() {
+      self.blend_duration = if animate { BLEND } else { Duration::ZERO };
+      unsafe {
+        if animate {
+          let fade = gfx.dcomp.CreateAnimation()?;
+          fade.AddCubic(0.0, 0.0, 1.0 / BLEND.as_secs_f32(), 0.0, 0.0)?;
+          fade.End(BLEND.as_secs_f64(), 1.0)?;
+          self.image.SetOpacity(&fade)?;
+        } else {
+          self.image.SetOpacity2(1.0)?;
+        }
+      }
+      self.shown_since = Some(Instant::now());
     }
+    Ok(())
   }
 
   /// Time spent preparing frames while occluded doesn't count toward the
   /// handover. Restart it whenever a crossing gives way to a thumbnail.
   pub fn handed_over(&self) -> bool {
-    self.shown_since.is_some_and(|t| t.elapsed() >= HANDOVER)
+    self
+      .shown_since
+      .is_some_and(|t| t.elapsed() >= self.blend_duration + HANDOVER)
   }
 
   /// Draws the newest frame at `size` (the size it's shown at, so it's
@@ -342,7 +367,7 @@ impl Capture {
       Ok(())
     })?;
     if let Some(surface) = replacement {
-      unsafe { self.visual.SetContent(&surface)? };
+      unsafe { self.image.SetContent(&surface)? };
       self.surface = Some(surface);
     }
     self.drawn = size;
