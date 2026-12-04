@@ -103,7 +103,7 @@ fn overview() {
     "fixture tool must cover the reference pixel"
   );
   let began = Instant::now();
-  show(true, true, mode);
+  show(true, true, mode, false);
   let mut samples = Vec::new();
   let mut first_motion = None;
   while is_animating() {
@@ -146,7 +146,7 @@ fn overview() {
   assert_eq!(
     pixel(center.0, center.1),
     0xff,
-    "red fixture preview at grid position"
+    "red fixture preview at grid position {center:?}"
   );
   let r = enumerate::frame_bounds(app).unwrap();
   let pattern = || patch(r.left + 8, r.top + 85, 165, 38);
@@ -251,14 +251,14 @@ fn overview() {
     "landed pattern moved or was resampled"
   );
 
-  show(true, true, mode);
+  show(true, true, mode, false);
   tick();
   present();
   let before = with(|o| (o.openness, o.detail_alpha));
   close();
-  show(true, true, mode);
+  show(true, true, mode, false);
   assert_eq!(with(|o| (o.openness, o.detail_alpha)), before);
-  let fallback = enumerate::surfaces(enumerate::primary_monitor())
+  let fallback = enumerate::surfaces(enumerate::primary_monitor(), with(|o| o.work), None)
     .into_iter()
     .rev()
     .filter(|s| s.role != Role::Desktop)
@@ -271,7 +271,7 @@ fn overview() {
   });
   finish_close();
 
-  show(true, false, mode);
+  show(true, false, mode, false);
   assert!(with(|o| o.animation.is_none()
     && o.detail_hooks.is_empty()
     && !o.stack.has_desktop()));
@@ -285,7 +285,7 @@ fn overview() {
     0xff,
     "rear fixture must start behind A"
   );
-  show(true, true, mode);
+  show(true, true, mode, false);
   settle();
   on_click(slot_center(rear));
   let mut last_color = None;
@@ -308,7 +308,7 @@ fn overview() {
     "selected window must still be in front after hide"
   );
 
-  show(true, true, mode);
+  show(true, true, mode, false);
   settle();
   // Left of the grid padding, inside the rear window's desktop client.
   let sample = (r.left + 8, r.top + 138);
@@ -333,6 +333,240 @@ fn overview() {
     "desktop position exposed after middle click: {changed:x?}"
   );
   finish_close();
+  taskbar_and_deactivation(mode, HWND(number("VISTA_PROBE_INCOMING") as _));
+}
+
+fn taskbar_and_deactivation(mode: Previews, incoming: HWND) {
+  use windows::Win32::UI::Shell::SHQueryUserNotificationState;
+  use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOW, WindowFromPoint};
+  let monitor = enumerate::primary_monitor();
+  let taskbar =
+    unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(w!("Shell_TrayWnd"), None) }
+      .unwrap();
+  let mut bar = RECT::default();
+  unsafe {
+    GetWindowRect(taskbar, &mut bar).unwrap();
+  }
+  let p = POINT {
+    x: (bar.left + bar.right) / 2,
+    y: (bar.top + bar.bottom) / 2,
+  };
+  for keep in [true, false] {
+    let notification_state = unsafe { SHQueryUserNotificationState().unwrap() };
+    show(true, true, mode, keep);
+    settle();
+    assert_eq!(
+      unsafe { SHQueryUserNotificationState().unwrap() },
+      notification_state,
+      "Vista must not trigger fullscreen notification behavior"
+    );
+    let hwnd = with(|o| o.hwnd);
+    let expected = if keep { monitor.work } else { monitor.rect };
+    let mut bounds = RECT::default();
+    unsafe {
+      GetWindowRect(hwnd, &mut bounds).unwrap();
+    }
+    assert_eq!(Rect::from(bounds), expected);
+    if monitor.rect != monitor.work {
+      let hit = unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) };
+      assert_eq!(hit, if keep { taskbar } else { hwnd }, "taskbar hit test");
+      if !keep {
+        // Include the right-hand tray (clock, notification glyph and padding)
+        // as well as the background. A center swatch misses shell reflow.
+        let w = (bar.right - bar.left).min(240);
+        let h = (bar.bottom - bar.top).min(40);
+        let swatch = || patch(bar.right - w, p.y - h / 2, w, h);
+        let hidden = swatch();
+        close();
+        let mut landing = None;
+        while is_animating() {
+          pump();
+          tick();
+          present();
+          if is_visible() && with(|o| o.openness == 0.0) {
+            landing = Some(swatch());
+          }
+        }
+        let real = swatch();
+        let error = |samples: &[u32]| -> u32 {
+          samples
+            .iter()
+            .zip(&real)
+            .map(|(a, b)| {
+              [0, 8, 16]
+                .into_iter()
+                .map(|s| ((a >> s) & 255u32).abs_diff((b >> s) & 255u32))
+                .sum::<u32>()
+            })
+            .sum()
+        };
+        let landing_error = error(&landing.unwrap());
+        let hidden_error = error(&hidden);
+        println!("taskbar sample: settled and landed RGB errors {hidden_error}, {landing_error}");
+        assert!(
+          landing_error < hidden_error / 10,
+          "clock, tray glyphs and backdrop should already match before hide"
+        );
+        show(true, true, mode, keep);
+        settle();
+      }
+    }
+    unsafe {
+      let _ = ShowWindow(incoming, SW_SHOW);
+      assert!(SetForegroundWindow(incoming).as_bool());
+    }
+    let wait = Instant::now();
+    while !with(|o| o.yielding_focus) && wait.elapsed() < Duration::from_millis(400) {
+      pump();
+      present();
+    }
+    assert!(
+      is_visible() && is_animating() && with(|o| o.yielding_focus),
+      "focus loss should animate"
+    );
+    let r = enumerate::frame_bounds(incoming).unwrap();
+    let sample = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    // The real cyan window must cover Vista and receive input there.
+    let mut seen = false;
+    while is_animating() {
+      pump();
+      tick();
+      present();
+      if is_visible() && with(|o| o.openness > 0.1 && o.openness < 0.6) {
+        assert_eq!(unsafe { GetForegroundWindow() }, incoming);
+        assert_eq!(
+          unsafe {
+            GetAncestor(
+              WindowFromPoint(POINT {
+                x: sample.0,
+                y: sample.1,
+              }),
+              GA_ROOT,
+            )
+          },
+          incoming
+        );
+        assert!(with(|o| !o
+          .stack
+          .front_to_back()
+          .any(|s| s.hwnd == incoming)));
+        // DWM may still be fading in the new real window.
+        seen |= pixel(sample.0, sample.1) == 0xffff00;
+        if !keep && seen {
+          break;
+        }
+      }
+    }
+    assert!(seen);
+    if !keep {
+      show(true, true, mode, keep);
+      settle();
+      assert!(is_open() && unsafe { GetForegroundWindow() } == hwnd);
+      // A newly created slot follows the usual delayed eligibility check.
+      let wait = Instant::now();
+      while !with(|o| o.slots.iter().any(|s| s.window.hwnd == incoming))
+        && wait.elapsed() < Duration::from_millis(400)
+      {
+        pump();
+        if is_animating() {
+          tick();
+        }
+        present();
+      }
+      assert!(with(
+        |o| !o.yielding_focus && o.slots.iter().any(|s| s.window.hwnd == incoming)
+      ));
+      close();
+      settle();
+    } else {
+      assert!(!is_visible());
+      assert_eq!(unsafe { GetForegroundWindow() }, incoming);
+    }
+    unsafe {
+      let _ = ShowWindow(incoming, SW_HIDE);
+    }
+  }
+  show(true, false, mode, false);
+  unsafe {
+    let _ = ShowWindow(incoming, SW_SHOW);
+    let _ = SetForegroundWindow(incoming);
+  }
+  let start = Instant::now();
+  while is_visible() && start.elapsed() < Duration::from_millis(300) {
+    pump();
+    present();
+  }
+  assert!(!is_visible() && !is_animating(), "animations off");
+  if mode == Previews::Capture {
+    shell_dismissals();
+  }
+}
+
+fn shell_dismissals() {
+  use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_MENU, VK_TAB};
+  use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+  let chord = |keys: &[VIRTUAL_KEY]| {
+    let key = |vk, flags| INPUT {
+      r#type: INPUT_KEYBOARD,
+      Anonymous: INPUT_0 {
+        ki: KEYBDINPUT {
+          wVk: vk,
+          dwFlags: flags,
+          ..Default::default()
+        },
+      },
+    };
+    let inputs: Vec<_> = keys
+      .iter()
+      .map(|&k| key(k, KEYBD_EVENT_FLAGS(0)))
+      .chain(keys.iter().rev().map(|&k| key(k, KEYEVENTF_KEYUP)))
+      .collect();
+    assert_eq!(
+      unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) },
+      inputs.len() as u32
+    );
+  };
+  for start_menu in [false, true] {
+    show(true, true, Previews::Capture, false);
+    settle();
+    if start_menu {
+      chord(&[VK_LWIN]);
+    } else {
+      chord(&[VK_MENU, VK_TAB]);
+    }
+    let begin = Instant::now();
+    let mut animated = false;
+    while is_visible() && begin.elapsed() < Duration::from_secs(2) {
+      pump();
+      if is_animating() {
+        tick();
+      }
+      animated |= with(|o| o.yielding_focus && o.openness > 0.0 && o.openness < 1.0);
+      present();
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    let class = enumerate::class_name(foreground);
+    println!(
+      "{} dismissal: animated={animated}, foreground {class}",
+      if start_menu { "Windows key" } else { "Alt+Tab" }
+    );
+    assert!(animated && !is_visible());
+    if start_menu {
+      let process = crate::icon::exe_path(foreground).unwrap();
+      let name = std::path::Path::new(&process)
+        .file_stem()
+        .unwrap()
+        .to_string_lossy();
+      // On some builds Start gives its search host keyboard focus.
+      assert!(
+        ["StartMenuExperienceHost", "SearchHost"]
+          .iter()
+          .any(|host| name.eq_ignore_ascii_case(host)),
+        "foreground {process:?}"
+      );
+      chord(&[VK_ESCAPE]);
+    }
+  }
 }
 #[test]
 #[ignore = "requires RendererProbe --hosted-close"]
@@ -353,7 +587,7 @@ fn hosted_close_recovery() {
   let frame = enumerate::frame_bounds(hwnd).unwrap();
   create().unwrap();
   prepare_backdrop();
-  show(true, true, Previews::Capture);
+  show(true, true, Previews::Capture, false);
   settle();
   let (hwnd, pid, native_host) = with(|o| {
     let i = o.slots.iter().position(|s| s.window.hwnd == hwnd).unwrap();
@@ -450,7 +684,7 @@ fn calculator_close() {
   }
   create().unwrap();
   prepare_backdrop();
-  show(true, true, Previews::Capture);
+  show(true, true, Previews::Capture, false);
   settle();
   let r = enumerate::frame_bounds(hwnd).unwrap();
   // Sample inside the original client but away from any preview, including

@@ -101,11 +101,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
       if overlay::is_open() {
         overlay::close();
       } else {
-        let (include_minimized, animations, previews) = APP.with_borrow(|app| {
-          let c = &app.as_ref().unwrap().config;
-          (c.include_minimized, c.animations, c.previews)
-        });
-        overlay::show(include_minimized, animations.enabled(), previews);
+        let config = APP.with_borrow(|app| app.as_ref().unwrap().config.clone());
+        overlay::show(
+          config.include_minimized,
+          config.animations.enabled(),
+          config.previews,
+          config.show_taskbar,
+        );
       }
       LRESULT(0)
     }

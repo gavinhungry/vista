@@ -362,7 +362,11 @@ class RendererProbe {
       a.Show();
       tool.Show(a);
       foreach (string mode in new string[] { "thumbnails", "capture" })
+      using (var incoming = Window(new Rectangle(work.Left + 420, work.Top + 280, 260, 220), Color.Cyan, FormBorderStyle.Sizable))
       using (var rear = Window(area, Color.Fuchsia, FormBorderStyle.Sizable)) {
+        incoming.TopMost = false;
+        incoming.ShowInTaskbar = true;
+        incoming.Text = "Vista incoming window";
         rear.TopMost = a.TopMost = false;
         rear.ShowInTaskbar = true;
         rear.Text = "Vista probe rear";
@@ -375,6 +379,7 @@ class RendererProbe {
         start.UseShellExecute = false;
         start.EnvironmentVariables["VISTA_PROBE_MODE"] = mode;
         start.EnvironmentVariables["VISTA_PROBE_APP"] = a.Handle.ToInt64().ToString();
+        start.EnvironmentVariables["VISTA_PROBE_INCOMING"] = incoming.Handle.ToInt64().ToString();
         start.EnvironmentVariables["VISTA_PROBE_CARD"] = card.Handle.ToInt64().ToString();
         start.EnvironmentVariables["VISTA_PROBE_REAR"] = rear.Handle.ToInt64().ToString();
         var sample = tool.PointToScreen(new Point(24, 24));

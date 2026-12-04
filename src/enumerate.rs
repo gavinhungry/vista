@@ -42,7 +42,7 @@ impl Rect {
       && other.top < self.bottom
   }
 
-  fn intersection(self, other: Rect) -> Option<Rect> {
+  pub fn intersection(self, other: Rect) -> Option<Rect> {
     let rect = Rect {
       left: self.left.max(other.left),
       top: self.top.max(other.top),
@@ -124,7 +124,8 @@ struct Ctx {
   shell: HWND,
   pid: u32,
   shell_pid: u32,
-  collect_surfaces: bool,
+  surface_area: Option<Rect>,
+  below: Option<HWND>,
   metadata: bool,
   inventory: Inventory,
   skipped: BTreeMap<&'static str, u32>,
@@ -141,6 +142,7 @@ pub struct Inventory {
 pub enum Role {
   Moving,
   Stationary,
+  Taskbar,
   Desktop,
 }
 
@@ -372,13 +374,19 @@ fn inspect(hwnd: HWND, ctx: &Ctx) -> Result<Entry, &'static str> {
       return Err("vista");
     }
     let class = class_name(hwnd);
-    if matches!(class.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-      return Err("taskbar");
-    }
+    let taskbar = matches!(class.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd");
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     let desktop_host = hwnd == ctx.shell || matches!(class.as_str(), "Progman" | "WorkerW");
-    let (role, exclusion) = if desktop_host {
-      if !ctx.collect_surfaces || minimized || pid != ctx.shell_pid || !contains_desktop_view(hwnd)
+    let (role, exclusion) = if taskbar {
+      if ctx.surface_area != Some(ctx.monitor.rect) || pid != ctx.shell_pid {
+        return Err("taskbar");
+      }
+      (Role::Taskbar, Some("taskbar"))
+    } else if desktop_host {
+      if ctx.surface_area.is_none()
+        || minimized
+        || pid != ctx.shell_pid
+        || !contains_desktop_view(hwnd)
       {
         return Err("shell");
       }
@@ -391,7 +399,7 @@ fn inspect(hwnd: HWND, ctx: &Ctx) -> Result<Entry, &'static str> {
       (Role::Moving, None)
     };
     if let Some(reason) = exclusion
-      && (!ctx.collect_surfaces || minimized)
+      && (ctx.surface_area.is_none() || minimized)
     {
       return Err(reason);
     }
@@ -465,7 +473,13 @@ impl Inventory {
 
 extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
   let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
-  let work = ctx.collect_surfaces.then_some(ctx.monitor.work);
+  if let Some(boundary) = ctx.below {
+    if hwnd == boundary {
+      ctx.below = None;
+    }
+    return true.into();
+  }
+  let work = ctx.surface_area;
   if let Err(reason) =
     inspect(hwnd, ctx).and_then(|entry| ctx.inventory.record(entry, work, window_bounds))
   {
@@ -474,18 +488,19 @@ extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
   true.into()
 }
 
-fn context(include_minimized: bool, monitor: Monitor, collect_surfaces: bool) -> Ctx {
+fn context(include_minimized: bool, monitor: Monitor, surface_area: Option<Rect>) -> Ctx {
   let shell = unsafe { GetShellWindow() };
   Ctx {
     include_minimized,
     monitor,
     shell,
-    shell_pid: if collect_surfaces {
+    shell_pid: if surface_area.is_some() {
       process_id(shell)
     } else {
       0
     },
-    collect_surfaces,
+    surface_area,
+    below: None,
     metadata: true,
     pid: unsafe { GetCurrentProcessId() },
     inventory: Inventory::default(),
@@ -496,12 +511,16 @@ fn context(include_minimized: bool, monitor: Monitor, collect_surfaces: bool) ->
 /// One window, if it would be shown in the overview (e.g. one that appeared
 /// while it's open); otherwise why not.
 pub fn window(hwnd: HWND, include_minimized: bool) -> Result<WindowInfo, &'static str> {
-  inspect(hwnd, &context(include_minimized, primary_monitor(), false))?.selection
+  inspect(hwnd, &context(include_minimized, primary_monitor(), None))?.selection
 }
 
 /// Top-level windows to show in the overview, in Z order (topmost first).
-pub fn enumerate(include_minimized: bool, monitor: Monitor, collect_surfaces: bool) -> Inventory {
-  let mut ctx = context(include_minimized, monitor, collect_surfaces);
+pub fn enumerate(
+  include_minimized: bool,
+  monitor: Monitor,
+  surface_area: Option<Rect>,
+) -> Inventory {
+  let mut ctx = context(include_minimized, monitor, surface_area);
   unsafe {
     let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
   }
@@ -519,7 +538,7 @@ pub fn enumerate(include_minimized: bool, monitor: Monitor, collect_surfaces: bo
       surface.role,
       surface.placement(
         surface.frame,
-        monitor.work,
+        surface_area.unwrap_or(monitor.work),
         (surface.bounds.width(), surface.bounds.height())
       )
     );
@@ -547,8 +566,9 @@ pub fn enumerate(include_minimized: bool, monitor: Monitor, collect_surfaces: bo
 }
 
 /// Rendering-only refresh: never synchronously request titles or icons here.
-pub fn surfaces(monitor: Monitor) -> Vec<Surface> {
-  let mut ctx = context(false, monitor, true);
+pub fn surfaces(monitor: Monitor, area: Rect, below: Option<HWND>) -> Vec<Surface> {
+  let mut ctx = context(false, monitor, Some(area));
+  ctx.below = below;
   ctx.metadata = false;
   unsafe {
     let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
@@ -574,6 +594,7 @@ mod tests {
     let selection = match role {
       Role::Desktop => Err("shell"),
       Role::Stationary => Err("owned"),
+      Role::Taskbar => Err("taskbar"),
       Role::Moving => Ok(WindowInfo {
         hwnd,
         pid: 1,

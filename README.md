@@ -10,7 +10,8 @@ Features
 
 - Live window previews that keep updating while the overview is open.
 - Smooth animation from each window's real position into a natural layout.
-- Blurred, dimmed wallpaper backdrop; the taskbar stays visible.
+- Blurred, dimmed wallpaper across the primary monitor, with an option to keep
+  the taskbar visible.
 - Minimized windows shown as icon cards, restored when clicked.
 - Middle-click to close a window.
 - Windows that open or close while the overview is open are added or removed.
@@ -52,6 +53,7 @@ changes.
 | ------------------- | --------------- | ------------------------------------------------------ |
 | `hotkey`            | `"win+shift+o"` | Global hotkey (see below)                              |
 | `include_minimized` | `true`          | Show minimized windows                                 |
+| `show_taskbar`      | `false`         | Leave the taskbar visible while the overview is open   |
 | `animations`        | `"system"`      | `"system"` follows Windows' setting, or `"on"`/`"off"` |
 | `previews`          | `"capture"`     | `"capture"` or `"thumbnails"` (see below)              |
 

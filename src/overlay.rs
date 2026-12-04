@@ -43,16 +43,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
   BeginDeferWindowPos, CHILDID_SELF, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
   EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
   EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW,
-  EVENT_OBJECT_UNCLOAKED, EndDeferWindowPos, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetCaretBlinkTime,
-  GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect, HTCLIENT, HTTRANSPARENT,
-  HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW,
-  MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN,
-  SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE,
-  SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, WA_INACTIVE,
-  WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-  WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-  WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-  WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+  EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EndDeferWindowPos, GA_ROOT, GA_ROOTOWNER,
+  GetAncestor, GetCaretBlinkTime, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect,
+  HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible,
+  KillTimer, LoadCursorW, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, OBJID_WINDOW, PostMessageW,
+  RegisterClassW, SET_WINDOW_POS_FLAGS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+  SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+  SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+  ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
+  WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+  WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+  WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+  WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
@@ -120,6 +122,7 @@ const WM_PENDING_EVENTS: u32 = WM_APP + 1;
 /// captures have new frames.
 const WM_CAPTURES_STARTED: u32 = WM_APP + 2;
 const WM_CAPTURE_FRAMES: u32 = WM_APP + 3;
+const WM_DISMISS: u32 = WM_APP + 4;
 /// Fires once captures have shown long enough to hide their thumbnails.
 const HANDOVER_TIMER: usize = 2;
 /// Longest captures wait for each other before switching over from
@@ -275,6 +278,7 @@ struct Scene {
   _target: IDCompositionTarget,
   _ui_target: IDCompositionTarget,
   sharp: IDCompositionVisual3,
+  tray_cover: IDCompositionVisual3,
   blurred: IDCompositionVisual3,
   cards: IDCompositionVisual3,
   search: IDCompositionVisual3,
@@ -320,9 +324,10 @@ struct Overlay {
   openness: f32,
   animation: Option<Animation>,
   animate: bool,
-  /// Set once a clicked window has been given the foreground, so losing it
-  /// doesn't cut the closing animation short.
+  /// Ignore overview input during an activation handoff or external dismissal.
   handing_off: bool,
+  /// Closing behind a window that took the foreground on its own.
+  yielding_focus: bool,
   /// Window to give the foreground once the overlay has closed.
   pending_focus: Option<(HWND, u32)>,
   /// Window selected with the keyboard; `None` means the search box has
@@ -474,6 +479,15 @@ pub fn create() -> Result<()> {
       None,
     )?;
     OVERLAY_HWND.set(hwnd);
+    // Otherwise Explorer treats the overview as a fullscreen app: automatic
+    // Do Not Disturb and fullscreen styling can change the clock/bell layout.
+    for layer in [hwnd, ui_hwnd, top_hwnd] {
+      windows::Win32::UI::WindowsAndMessaging::SetPropW(
+        layer,
+        w!("NonRudeHWND"),
+        Some(windows::Win32::Foundation::HANDLE(1 as _)),
+      )?;
+    }
     OVERLAY.set(Some(Overlay {
       hwnd,
       ui_hwnd,
@@ -503,6 +517,7 @@ pub fn create() -> Result<()> {
       animation: None,
       animate: true,
       handing_off: false,
+      yielding_focus: false,
       pending_focus: None,
       highlight: None,
       hovered: None,
@@ -524,6 +539,7 @@ fn build_scene(hwnd: HWND, ui_hwnd: HWND, top_hwnd: HWND) -> Result<Scene> {
   let target = gfx.target(hwnd)?;
   let root = gfx.visual()?;
   let sharp = gfx.visual()?;
+  let tray_cover = gfx.visual()?;
   let blurred = gfx.visual()?;
   let cards = gfx.visual()?;
   let search = gfx.visual()?;
@@ -533,7 +549,8 @@ fn build_scene(hwnd: HWND, ui_hwnd: HWND, top_hwnd: HWND) -> Result<Scene> {
   let top = gfx.visual()?;
   unsafe {
     root.AddVisual(&sharp, true, None)?;
-    root.AddVisual(&blurred, true, &sharp)?;
+    root.AddVisual(&tray_cover, true, &sharp)?;
+    root.AddVisual(&blurred, true, &tray_cover)?;
     ui.AddVisual(&cards, true, None)?;
     ui.AddVisual(&search, true, &cards)?;
     ui_target.SetRoot(&ui)?;
@@ -546,6 +563,7 @@ fn build_scene(hwnd: HWND, ui_hwnd: HWND, top_hwnd: HWND) -> Result<Scene> {
     _target: target,
     _ui_target: ui_target,
     sharp,
+    tray_cover,
     blurred,
     cards,
     search,
@@ -587,6 +605,7 @@ fn update_backdrop(scene: &mut Scene, monitor: Rect, dpi: u32) -> Result<()> {
   let backdrop = wallpaper::render(&scene.gfx, source)?;
   unsafe {
     scene.sharp.SetContent(&backdrop.sharp)?;
+    scene.tray_cover.SetContent(&backdrop.sharp)?;
     scene.blurred.SetContent(&backdrop.blurred)?;
   }
   scene.backdrop = Some(backdrop);
@@ -1380,6 +1399,7 @@ fn apply(o: &Overlay, openness: f32) {
   }
   unsafe {
     let _ = scene.blurred.SetOpacity2(openness);
+    let _ = scene.tray_cover.SetOpacity2(1.0 - o.detail_alpha);
     let _ = scene.search.SetOpacity2(openness);
     for (i, (slot, &show_capture)) in o.slots.iter().zip(&showing).enumerate() {
       let r = slot_rect(o, slot, openness).grown(lift * slot.lift.current());
@@ -1542,7 +1562,9 @@ fn captures_showing(
   // The shell is below the app stack and never blocks a capture.
   let mut above = Vec::<(RectF, Option<usize>)>::new();
   for source in o.stack.front_to_back() {
-    if source.role == Role::Stationary && (o.detail_alpha > 0.0 || through_landing) {
+    if matches!(source.role, Role::Stationary | Role::Taskbar)
+      && (o.detail_alpha > 0.0 || through_landing)
+    {
       let mut r = RectF::from(source.frame);
       r.left -= o.work.left as f32;
       r.top -= o.work.top as f32;
@@ -1692,6 +1714,7 @@ fn watch_details(o: &mut Overlay) {
   install_hooks(
     &mut o.detail_hooks,
     &[
+      (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
       (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
       (EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER),
       (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
@@ -1839,16 +1862,27 @@ fn on_new_windows() {
   }
 }
 
-pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
+pub fn show(include_minimized: bool, animate: bool, previews: Previews, show_taskbar: bool) {
   // Reopening while closing: reverse from wherever it is.
   if is_visible() {
-    let (hwnd, was_handing_off) = with(|o| {
+    let (hwnd, was_handing_off, yielded) = with(|o| {
       o.animate = animate;
       start_animation(o, 1.0);
       o.pending_focus = None;
-      (o.hwnd, std::mem::replace(&mut o.handing_off, false))
+      (
+        o.hwnd,
+        std::mem::take(&mut o.handing_off),
+        std::mem::take(&mut o.yielding_focus),
+      )
     });
     // The clicked window has the foreground by now; take it back.
+    if yielded {
+      unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, position_only());
+      }
+      refresh_stack();
+      with(|o| apply(o, o.openness));
+    }
     if was_handing_off {
       unsafe {
         let _ = SetForegroundWindow(hwnd);
@@ -1860,14 +1894,17 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
 
   let (hwnd, ui_hwnd, top_hwnd) = with(|o| (o.hwnd, o.ui_hwnd, o.top_hwnd));
   let monitor = enumerate::primary_monitor();
-  let inventory = enumerate::enumerate(include_minimized, monitor, animate);
+  let origin = if show_taskbar {
+    monitor.work
+  } else {
+    monitor.rect
+  };
+  let inventory = enumerate::enumerate(include_minimized, monitor, animate.then_some(origin));
   let windows = inventory.windows;
   let dpi = unsafe { GetDpiForWindow(hwnd) };
 
-  // The overlay covers the work area, leaving the taskbar visible, and its
-  // client coordinates have their origin at the work area's top-left.
+  // Layout, input and source cropping share this overlay-client origin.
   let mon = monitor.rect;
-  let origin = monitor.work;
   let to_client = |r: Rect| Rect {
     left: r.left - origin.left,
     top: r.top - origin.top,
@@ -1875,7 +1912,7 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
     bottom: r.bottom - origin.top,
   };
   let pad = scale(dpi, 48);
-  let work = to_client(monitor.work);
+  let work = to_client(origin);
   // The search box sits at the top centre; the grid goes below it.
   let margin = scale(dpi, SEARCH_MARGIN);
   let search_w = scale(dpi, SEARCH_WIDTH).min(work.width() - 2 * pad).max(1);
@@ -1898,7 +1935,7 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
 
   let ok = with(|o| -> Result<()> {
     o.animate = animate;
-    o.work = monitor.work;
+    o.work = origin;
     o.detail_alpha = if animate { 1.0 } else { 0.0 };
     let mut sources: Vec<_> = inventory.surfaces.into_iter().rev().collect();
     // A window wholly behind the taskbar can still have a visible grid slot.
@@ -1906,10 +1943,6 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
       if !sources.iter().any(|s| s.hwnd == w.hwnd) {
         sources.push(Surface::moving(w));
       }
-    }
-    o.stack.sync(hwnd, ui_hwnd, sources);
-    if animate && !o.stack.has_desktop() {
-      log!("desktop thumbnail unavailable; using wallpaper and moving previews");
     }
     o.previews = previews;
     o.include_minimized = include_minimized;
@@ -1923,12 +1956,17 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
     let backdrop_offset = to_client(mon);
     o.backdrop_offset = (backdrop_offset.left as f32, backdrop_offset.top as f32);
     let scene = o.scene.as_ref().unwrap();
-    for visual in [&scene.sharp, &scene.blurred] {
+    for visual in [&scene.sharp, &scene.tray_cover, &scene.blurred] {
       unsafe {
         visual.SetOffsetX2(backdrop_offset.left as f32)?;
         visual.SetOffsetY2(backdrop_offset.top as f32)?;
       }
     }
+    sync_stack(o, monitor, sources)?;
+    if animate && !o.stack.has_desktop() {
+      log!("desktop thumbnail unavailable; using wallpaper and moving previews");
+    }
+    let scene = o.scene.as_ref().unwrap();
     // Thumbnails stack in registration order, so go bottom-most first to
     // match the real Z order while windows overlap.
     let mut slots = Vec::with_capacity(windows.len());
@@ -2229,9 +2267,74 @@ fn start_animation(o: &mut Overlay, to: f32) {
   });
 }
 
+/// If Explorer occupies an entire reserved monitor edge, leave the actual
+/// bar behind the transparent composition window and fade wallpaper over it.
+/// Its live backdrop material cannot be reconstructed from a DWM thumbnail.
+fn sync_stack(
+  o: &mut Overlay,
+  monitor: enumerate::Monitor,
+  mut sources: Vec<Surface>,
+) -> Result<()> {
+  let mon = monitor.rect;
+  let work = monitor.work;
+  let dock = sources.iter().enumerate().find_map(|(i, s)| {
+    if s.role != Role::Taskbar || o.work != mon {
+      return None;
+    }
+    let strip = s.frame.intersection(mon)?;
+    if strip.intersection(work).is_some() {
+      return None;
+    }
+    let area = |r: Rect| i64::from(r.width()) * i64::from(r.height());
+    // If an app straddles the bar, keep both thumbnails in real Z order.
+    // A preview on the upper HWND cannot pass behind the native bar.
+    if area(strip) + area(work) != area(mon)
+      || sources.iter().any(|other| {
+        matches!(other.role, Role::Moving | Role::Stationary)
+          && other.frame.intersection(strip).is_some()
+      })
+    {
+      return None;
+    }
+    Some((i, strip))
+  });
+  let (opaque, cover) = if let Some((i, strip)) = dock {
+    sources.remove(i);
+    sources.retain_mut(|s| {
+      if s.role == Role::Desktop {
+        let Some(frame) = s.frame.intersection(work) else {
+          return false;
+        };
+        s.frame = frame;
+      }
+      true
+    });
+    (work, strip)
+  } else {
+    (mon, Rect::default())
+  };
+  let clip = |r: Rect| {
+    gfx::rect_f(
+      (r.left - mon.left) as f32,
+      (r.top - mon.top) as f32,
+      (r.right - mon.left) as f32,
+      (r.bottom - mon.top) as f32,
+    )
+  };
+  let scene = o.scene.as_ref().unwrap();
+  unsafe {
+    scene.sharp.SetClip2(&clip(opaque))?;
+    scene.tray_cover.SetClip2(&clip(cover))?;
+  }
+  o.stack.sync(o.hwnd, o.ui_hwnd, sources);
+  Ok(())
+}
+
 fn refresh_stack() {
   // Enumeration calls into Win32. It may dispatch window events.
-  let mut sources = enumerate::surfaces(enumerate::primary_monitor());
+  let (area, below) = with(|o| (o.work, o.yielding_focus.then_some(o.hwnd)));
+  let monitor = enumerate::primary_monitor();
+  let mut sources = enumerate::surfaces(monitor, area, below);
   sources.reverse();
   with(|o| {
     if !o.animate || o.animation.is_none() {
@@ -2258,6 +2361,13 @@ fn refresh_stack() {
         };
       } else {
         // A newly shown window can contribute pixels before it gets a slot.
+        // Its initial SHOW notification may have been consumed while yielding
+        // focus. Recheck eligibility if the hotkey reverses that dismissal.
+        if o.animation.as_ref().is_some_and(|a| a.to == 1.0)
+          && !o.pending_windows.iter().any(|(h, _)| *h == s.hwnd)
+        {
+          on_any_window_event(o, EVENT_OBJECT_SHOW, s.hwnd);
+        }
         s.role = Role::Stationary;
       }
       true
@@ -2280,7 +2390,9 @@ fn refresh_stack() {
         )
       });
     }
-    o.stack.sync(o.hwnd, o.ui_hwnd, sources);
+    if let Err(e) = sync_stack(o, monitor, sources) {
+      log!("updating wallpaper clip: {e}");
+    }
   });
 }
 
@@ -2289,7 +2401,7 @@ pub fn close() {
   if !is_visible() {
     return;
   }
-  let (animate, fresh) = with(|o| (o.animate, o.animation.is_none()));
+  let (animate, fresh, refresh) = with(|o| (o.animate, o.animation.is_none(), o.yielding_focus));
   if !animate {
     finish_close();
     return;
@@ -2297,8 +2409,10 @@ pub fn close() {
   with(|o| {
     start_animation(o, 0.0);
   });
-  if fresh {
+  if fresh || refresh {
     refresh_stack();
+  }
+  if fresh {
     with(|o| {
       if o.animation.is_some() {
         watch_details(o);
@@ -2306,6 +2420,73 @@ pub fn close() {
     });
   }
   with(|o| apply(o, o.openness));
+}
+
+fn position_only() -> SET_WINDOW_POS_FLAGS {
+  SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER
+}
+
+/// Keep the incoming foreground HWND above all three layers while the rest
+/// of the desktop lands. Changing the owner's topmost band includes its
+/// owned windows. Never move the incoming HWND or give Vista focus here.
+fn dismiss_for_focus_loss() {
+  use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, HWND_NOTOPMOST,
+  };
+  if !is_visible() {
+    return;
+  }
+  let foreground = unsafe { GetForegroundWindow() };
+  let (hwnd, ui, top, animate, ignore, closing) = with(|o| {
+    (
+      o.hwnd,
+      o.ui_hwnd,
+      o.top_hwnd,
+      o.animate,
+      o.yielding_focus
+        || (o.handing_off
+          && o.pending_focus.is_none_or(|(target, _)| {
+            target == foreground || unsafe { GetAncestor(foreground, GA_ROOTOWNER) } == target
+          })),
+      o.animation.as_ref().is_some_and(|a| a.to == 0.0),
+    )
+  });
+  if ignore || [hwnd, ui, top].contains(&foreground) {
+    return;
+  }
+  if !animate {
+    finish_close();
+    return;
+  }
+  with(|o| {
+    o.pending_focus = None;
+    o.yielding_focus = true;
+    o.handing_off = true;
+  });
+  let position = || unsafe {
+    SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, position_only())?;
+    if !foreground.is_invalid()
+      && GetWindowLongPtrW(foreground, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+    {
+      let mut after = foreground;
+      for layer in [top, ui, hwnd] {
+        SetWindowPos(layer, Some(after), 0, 0, 0, 0, position_only())?;
+        after = layer;
+      }
+    }
+    Ok::<(), windows::core::Error>(())
+  };
+  if let Err(e) = position() {
+    log!("yielding overview to foreground: {e}");
+    finish_close();
+    return;
+  }
+  if closing {
+    refresh_stack();
+    with(|o| apply(o, o.openness));
+  } else {
+    close();
+  }
 }
 
 /// Advances the running animation by one frame. Call once per composition
@@ -2411,6 +2592,7 @@ fn finish_close() {
     o.highlight = None;
     o.hovered = None;
     o.handing_off = false;
+    o.yielding_focus = false;
     o.capture_start = None;
     o.capture_began = None;
     o.captures_live_at.set(None);
@@ -3451,6 +3633,7 @@ extern "system" fn top_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
   match msg {
+    WM_MOUSEACTIVATE if with(|o| o.yielding_focus) => LRESULT(MA_NOACTIVATEANDEAT as isize),
     WM_KEYDOWN if on_key(VIRTUAL_KEY(wparam.0 as u16)) => LRESULT(0),
     WM_TIMER if wparam.0 == CARET_TIMER => {
       on_blink();
@@ -3533,11 +3716,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
       LRESULT(0)
     }
     WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-      // Another window took the foreground; get out of its way at once,
-      // unless it's the one we just activated.
-      if is_visible() && !with(|o| o.handing_off) {
-        finish_close();
+      unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_DISMISS, WPARAM(0), LPARAM(0));
       }
+      LRESULT(0)
+    }
+    WM_DISMISS => {
+      dismiss_for_focus_loss();
       LRESULT(0)
     }
     _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

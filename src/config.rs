@@ -7,17 +7,20 @@ use windows::core::BOOL;
 
 use crate::hotkey::Hotkey;
 
-const DEFAULT_CONFIG: &str = r#"# Global hotkey. Modifiers: win, shift, ctrl, alt; required unless the key is
-# F13-F24. Default: "win+shift+o"
+const DEFAULT_CONFIG: &str = r#"# Open or close the overview. Combine a key with win, shift, ctrl, or alt.
+# F13 through F24 can also be used on their own.
 hotkey = "win+shift+o"
-# Show minimized windows in the overview. Default: true
+
+# Include minimized windows as cards.
 include_minimized = true
-# Animations: "system" follows Windows' "Animation effects" setting,
-# "on" or "off" overrides it. Default: "system"
+
+# Leave room for the taskbar while the overview is open.
+show_taskbar = false
+
+# Follow Windows' animation setting, or override it with "on" or "off".
 animations = "system"
-# Window previews: "capture" draws them from captures of each window, scaled
-# sharply; "thumbnails" uses Windows' own live thumbnails, which are lighter on
-# GPU memory but softer. Default: "capture"
+
+# Use "capture" for sharper previews or "thumbnails" to use less GPU memory.
 previews = "capture"
 "#;
 
@@ -69,6 +72,7 @@ pub enum Previews {
 struct RawConfig {
   hotkey: String,
   include_minimized: bool,
+  show_taskbar: bool,
   animations: Animations,
   previews: Previews,
 }
@@ -78,6 +82,7 @@ impl Default for RawConfig {
     Self {
       hotkey: "win+shift+o".into(),
       include_minimized: true,
+      show_taskbar: false,
       animations: Animations::System,
       previews: Previews::Capture,
     }
@@ -88,6 +93,7 @@ impl Default for RawConfig {
 pub struct Config {
   pub hotkey: Hotkey,
   pub include_minimized: bool,
+  pub show_taskbar: bool,
   pub animations: Animations,
   pub previews: Previews,
 }
@@ -98,6 +104,7 @@ impl Default for Config {
     Self {
       hotkey: raw.hotkey.parse().expect("default hotkey is valid"),
       include_minimized: raw.include_minimized,
+      show_taskbar: raw.show_taskbar,
       animations: raw.animations,
       previews: raw.previews,
     }
@@ -134,7 +141,25 @@ pub fn load() -> Result<Config, String> {
   Ok(Config {
     hotkey,
     include_minimized: raw.include_minimized,
+    show_taskbar: raw.show_taskbar,
     animations: raw.animations,
     previews: raw.previews,
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn taskbar_is_opt_in_with_or_without_the_template() {
+    for text in [DEFAULT_CONFIG, ""] {
+      assert!(!toml::from_str::<RawConfig>(text).unwrap().show_taskbar);
+    }
+    assert!(
+      toml::from_str::<RawConfig>("show_taskbar = true")
+        .unwrap()
+        .show_taskbar
+    );
+  }
 }
