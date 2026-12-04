@@ -68,7 +68,7 @@ use crate::icon;
 use crate::layout;
 use crate::log;
 use crate::search::{self, Field, Motion};
-use crate::timing::{self, Timing};
+use crate::timing;
 use crate::transition::{self, Stack};
 use crate::wallpaper::{self, Backdrop};
 
@@ -270,8 +270,9 @@ struct Stats {
   busy: Duration,
   /// Refreshes that passed between consecutive ticks without one of ours.
   skipped: u64,
-  last_refresh: Option<u64>,
-  first: Option<Timing>,
+  /// When the first and latest ticks were shown, in `timing::now()` seconds.
+  first_shown: Option<f64>,
+  last_shown: Option<f64>,
 }
 
 /// GPU resources; rebuilt together if the device is lost.
@@ -2572,27 +2573,28 @@ pub fn tick() {
     st.ticks += 1;
     st.busy += tick_start.elapsed();
     if let Some(tm) = timing {
-      if let Some(last) = st.last_refresh {
-        st.skipped += tm.refreshes.saturating_sub(last + 1);
+      // DWM's refresh counter advances by one each time it's read, however
+      // many refreshes have passed, so count them from when ticks are shown.
+      if let Some(last) = st.last_shown {
+        let passed = ((shown_at - last) / tm.period).round() as u64;
+        st.skipped += passed.saturating_sub(1);
       }
-      st.last_refresh = Some(tm.refreshes);
-      st.first.get_or_insert(tm);
+      st.last_shown = Some(shown_at);
+      st.first_shown.get_or_insert(shown_at);
     }
     if t < 1.0 {
       return false;
     }
-    let (refreshes, composed) = match (st.first, timing) {
-      (Some(a), Some(b)) => (b.refreshes - a.refreshes + 1, b.frames - a.frames + 1),
-      _ => (0, 0),
+    let refreshes = match (st.first_shown, st.last_shown, timing) {
+      (Some(first), Some(last), Some(tm)) => ((last - first) / tm.period).round() as u64 + 1,
+      _ => 0,
     };
     log!(
-      "animation to {} done: {} ticks over {} refreshes ({} skipped), DWM composed {} frames, \
-       {:?} busy per tick",
+      "animation to {} done: {} ticks over {} refreshes ({} skipped), {:?} busy per tick",
       a.to,
       st.ticks,
       refreshes,
       st.skipped,
-      composed,
       st.busy / st.ticks
     );
     let closed = a.to == 0.0;

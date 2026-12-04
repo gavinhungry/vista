@@ -33,10 +33,6 @@ pub struct Timing {
   pub next_vblank: f64,
   /// Refresh period in seconds.
   pub period: f64,
-  /// Refreshes since boot.
-  pub refreshes: u64,
-  /// Frames DWM has composed.
-  pub frames: u64,
 }
 
 pub fn current() -> Option<Timing> {
@@ -58,7 +54,5 @@ pub fn current() -> Option<Timing> {
   Some(Timing {
     next_vblank: next,
     period,
-    refreshes: info.cRefresh,
-    frames: info.cFrame,
   })
 }
