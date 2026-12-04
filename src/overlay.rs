@@ -1001,6 +1001,10 @@ fn draw_search_box(
       dc.PopAxisAlignedClip();
     }
 
+    // The content sits a little high, as in WinUI's TextBox, so it looks
+    // centred above the focus accent line rather than the whole pill.
+    let dy = -d(1);
+
     // Search glyph on the left.
     let pad = d(SEARCH_PADDING);
     let glyph_size = d(SEARCH_FONT);
@@ -1009,7 +1013,7 @@ fn draw_search_box(
       &[0xE721],
       &glyph_format,
       // Nudged down: the glyph sits high in its font's line box.
-      &gfx::rect_f(pad, d(1), pad + glyph_size, h + d(1)),
+      &gfx::rect_f(pad, d(1) + dy, pad + glyph_size, h + d(1) + dy),
       &dim,
       D2D1_DRAW_TEXT_OPTIONS_NONE,
       DWRITE_MEASURING_MODE_NATURAL,
@@ -1078,7 +1082,7 @@ fn draw_search_box(
       D2D1_ANTIALIAS_MODE_ALIASED,
     );
     let (sel_start, sel_end) = st.selection;
-    let (line_top, line_bottom) = st.line;
+    let (line_top, line_bottom) = (st.line.0 + dy, st.line.1 + dy);
     if focused && sel_end > sel_start {
       dc.FillRectangle(
         &gfx::rect_f(x + sel_start, line_top, x + sel_end, line_bottom),
@@ -1091,7 +1095,7 @@ fn draw_search_box(
       (x, &text)
     };
     dc.DrawTextLayout(
-      Vector2 { x: text_x, y: 0.0 },
+      Vector2 { x: text_x, y: dy },
       &st.layout,
       brush,
       D2D1_DRAW_TEXT_OPTIONS_NONE,
