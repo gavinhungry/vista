@@ -105,7 +105,7 @@ fn class_name(hwnd: HWND) -> String {
   String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-fn title(hwnd: HWND) -> String {
+pub fn title(hwnd: HWND) -> String {
   let mut buf = [0u16; 512];
   let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
   String::from_utf16_lossy(&buf[..n.max(0) as usize])
@@ -264,16 +264,26 @@ extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
   true.into()
 }
 
-/// Top-level windows to show in the overview, in Z order (topmost first).
-pub fn enumerate(include_minimized: bool) -> Vec<WindowInfo> {
-  let mut ctx = Ctx {
+fn context(include_minimized: bool) -> Ctx {
+  Ctx {
     include_minimized,
     monitor: primary_monitor(),
     shell: unsafe { GetShellWindow() },
     pid: unsafe { GetCurrentProcessId() },
     windows: Vec::new(),
     skipped: BTreeMap::new(),
-  };
+  }
+}
+
+/// One window, if it would be shown in the overview (e.g. one that appeared
+/// while it's open); otherwise why not.
+pub fn window(hwnd: HWND, include_minimized: bool) -> Result<WindowInfo, &'static str> {
+  inspect(hwnd, &context(include_minimized))
+}
+
+/// Top-level windows to show in the overview, in Z order (topmost first).
+pub fn enumerate(include_minimized: bool) -> Vec<WindowInfo> {
+  let mut ctx = context(include_minimized);
   unsafe {
     let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
   }

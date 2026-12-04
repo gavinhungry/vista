@@ -11,7 +11,7 @@
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -206,8 +206,8 @@ pub struct Capture {
   /// Size and corner radius the surface was last drawn at.
   pub drawn: (i32, i32),
   drawn_radius: f32,
-  /// Whether a frame has been drawn.
-  ready: bool,
+  /// When the first frame was drawn.
+  ready_at: Option<Instant>,
 }
 
 impl Capture {
@@ -219,13 +219,19 @@ impl Capture {
       last: None,
       drawn: (0, 0),
       drawn_radius: 0.0,
-      ready: false,
+      ready_at: None,
     }
   }
 
   /// Whether a frame has been drawn yet; until then, show the thumbnail.
   pub fn ready(&self) -> bool {
-    self.ready
+    self.ready_at.is_some()
+  }
+
+  /// Whether it's had a frame for `HANDOVER`, so its thumbnail can go (for
+  /// windows that appear after the rest have switched over).
+  pub fn handed_over(&self) -> bool {
+    self.ready_at.is_some_and(|t| t.elapsed() >= HANDOVER)
   }
 
   /// Draws the newest frame at `size` (the size it's shown at, so it's
@@ -320,7 +326,7 @@ impl Capture {
     }
     self.drawn = size;
     self.drawn_radius = radius;
-    self.ready = true;
+    self.ready_at.get_or_insert_with(Instant::now);
     Ok(true)
   }
 

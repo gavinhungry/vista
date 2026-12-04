@@ -13,6 +13,7 @@ Features
 - Blurred, dimmed wallpaper backdrop; the taskbar stays visible.
 - Minimized windows shown as icon cards, restored when clicked.
 - Middle-click to close a window.
+- Windows that open or close while the overview is open are added or removed.
 - Type to filter windows by title or app name.
 
 Running

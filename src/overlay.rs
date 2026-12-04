@@ -45,17 +45,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
   VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-  CHILDID_SELF, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, EVENT_OBJECT_DESTROY,
-  EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, GA_ROOTOWNER, GetAncestor, GetCaretBlinkTime, GetCursorPos,
-  GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-  IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
-  OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-  SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-  SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-  WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-  WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-  WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-  WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+  CHILDID_SELF, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, EVENT_OBJECT_CLOAKED,
+  EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+  EVENT_OBJECT_UNCLOAKED, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetCaretBlinkTime, GetClientRect,
+  GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT,
+  HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW,
+  MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN,
+  SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
+  SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
+  SetWindowPos, ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+  WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+  WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+  WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+  WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
@@ -123,6 +125,10 @@ const HANDOVER_TIMER: usize = 2;
 /// Longest captures wait for each other before switching over from
 /// thumbnails anyway; see `capture_switch`.
 const CAPTURE_WAIT: Duration = Duration::from_secs(1);
+/// Fires to check windows that appeared while the overview is open, once
+/// they've had a moment to size and title themselves.
+const NEW_WINDOWS_TIMER: usize = 3;
+const NEW_WINDOW_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy)]
 struct RectF {
@@ -337,6 +343,14 @@ struct Overlay {
   /// thumbnails; see `capture_switch`.
   capture_began: Option<Instant>,
   captures_live_at: Cell<Option<Instant>>,
+  /// Captures being started for windows that appeared while open.
+  late_capture_rx: Vec<Receiver<(isize, Result<capture::Started>)>>,
+  /// Watching every window while open, for ones appearing and closing; and
+  /// windows that appeared, waiting to be checked. See `watch_windows`.
+  window_hooks: Vec<HWINEVENTHOOK>,
+  pending_windows: Vec<(HWND, Instant)>,
+  /// Whether minimized windows are shown, this time the overview is open.
+  include_minimized: bool,
   /// Whether the handover timer is set; see `HANDOVER_TIMER`.
   handover_pending: Cell<bool>,
 }
@@ -436,6 +450,10 @@ pub fn create() -> Result<()> {
       capture_start: None,
       capture_began: None,
       captures_live_at: Cell::new(None),
+      late_capture_rx: Vec::new(),
+      window_hooks: Vec::new(),
+      pending_windows: Vec::new(),
+      include_minimized: true,
       handover_pending: Cell::new(false),
       scene: None,
       slots: Vec::new(),
@@ -1335,7 +1353,16 @@ fn apply(o: &Overlay, openness: f32) {
   let lift = scale(unsafe { GetDpiForWindow(o.hwnd) }, HOVER_LIFT) as f32;
   let (live, handed_over) = capture_switch(o);
   let showing = captures_showing(o, openness, lift, live);
-  if live && !handed_over && !o.handover_pending.get() {
+  // Hiding thumbnails waits on the group, and on any late capture.
+  let late = o.slots.iter().zip(&showing).any(|(slot, &show)| {
+    show
+      && slot
+        .capture
+        .borrow()
+        .as_ref()
+        .is_some_and(|c| !c.handed_over())
+  });
+  if live && (!handed_over || late) && !o.handover_pending.get() {
     o.handover_pending.set(true);
     let ms = capture::HANDOVER.as_millis() as u32 + 10;
     unsafe {
@@ -1356,7 +1383,15 @@ fn apply(o: &Overlay, openness: f32) {
           // A showing capture covers the thumbnail, which (with its corner
           // caps) is hidden once captures have shown for `HANDOVER`.
           place_capture(scene, slot, r, opacity, show_capture);
-          let hide_thumbnail = show_capture && handed_over;
+          // Each capture also needs to have shown for a moment itself, for
+          // windows that appear after the rest have switched over.
+          let hide_thumbnail = show_capture
+            && handed_over
+            && slot
+              .capture
+              .borrow()
+              .as_ref()
+              .is_some_and(|c| c.handed_over());
           let props = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY,
             rcDestination: r.to_rect(),
@@ -1524,6 +1559,196 @@ fn update_caps(o: &Overlay, scene: &Scene, slot: &Slot, r: RectF, opacity: f32) 
   }
 }
 
+/// Adds a window that appeared while the overview is open. It animates from
+/// where it really is into a new layout, and follows the current filter.
+fn add_window(o: &mut Overlay, window: WindowInfo) {
+  let Some(scene) = &o.scene else { return };
+  let dpi = unsafe { GetDpiForWindow(o.hwnd) };
+  let mut origin = RECT::default();
+  let mut client = RECT::default();
+  unsafe {
+    let _ = GetWindowRect(o.hwnd, &mut origin);
+    let _ = GetClientRect(o.hwnd, &mut client);
+  }
+  let layout_rect = Rect {
+    left: window.rect.left - origin.left,
+    top: window.rect.top - origin.top,
+    right: window.rect.right - origin.left,
+    bottom: window.rect.bottom - origin.top,
+  };
+  let (from, content) = if window.minimized {
+    // A card grows in from the bottom centre, as when the overview opens;
+    // it's redrawn at its slot size once laid out.
+    let w = layout_rect.width() as f32 * CARD_START_SCALE;
+    let h = layout_rect.height() as f32 * CARD_START_SCALE;
+    let from = RectF {
+      left: client.right as f32 / 2.0 - w / 2.0,
+      top: client.bottom as f32 - h,
+      width: w,
+      height: h,
+    };
+    let content = make_card(scene, dpi, &window, from).unwrap_or_else(|e| {
+      log!("card for {:?} failed: {e}", window.title);
+      Content::None
+    });
+    (from, content)
+  } else {
+    let content = register_thumbnail(o.hwnd, &window).map_or(Content::None, Content::Thumbnail);
+    (RectF::from(layout_rect), content)
+  };
+  let visible = search::matches(&o.field.text(), &window.title, &window.process);
+  let radius = if window.minimized {
+    0.0
+  } else {
+    corners::radius(window.hwnd, window.rect, enumerate::primary_monitor().work)
+  };
+  log!("{:?} appeared", window.title);
+  let hwnd = window.hwnd;
+  let captured = !window.minimized;
+  o.slots.push(Slot {
+    window,
+    layout_rect,
+    from,
+    to: from,
+    prev_to: from,
+    content,
+    lift: Fade::default(),
+    watch: None,
+    visible,
+    shown: Fade::at(if visible { 1.0 } else { 0.0 }),
+    radius,
+    caps: RefCell::default(),
+    capture: RefCell::default(),
+  });
+  // It's the newest window, so on top, below any always-on-top ones.
+  let last = o.slots.len() - 1;
+  raise(o, last);
+  relayout(o);
+  if captured {
+    start_capture(o, hwnd);
+  }
+}
+
+/// Watches every window while the overview is open, to add ones that
+/// appear and drop ones that close; see `on_any_window_event`.
+fn watch_windows(o: &mut Overlay) {
+  for (first, last) in [
+    // Destroyed, shown, hidden.
+    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+    (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+    // Moved to another virtual desktop and back, among others.
+    (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+  ] {
+    let hook = unsafe {
+      SetWinEventHook(
+        first,
+        last,
+        None,
+        Some(win_event),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+      )
+    };
+    if hook.is_invalid() {
+      log!("watching windows failed");
+    } else {
+      o.window_hooks.push(hook);
+    }
+  }
+}
+
+/// Any window's event while the overview is open:
+/// - one in the overview closed, hid or was cloaked: drop it;
+/// - a new top-level window showed or was uncloaked: check it shortly (apps
+///   often show a window before sizing and titling it) and add it;
+/// - one in the overview was retitled: update it, for filtering.
+fn on_any_window_event(o: &mut Overlay, event: u32, hwnd: HWND) {
+  let index = o.slots.iter().position(|s| s.window.hwnd == hwnd);
+  match event {
+    EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED => {
+      if let Some(index) = index {
+        log!("{:?} closed", o.slots[index].window.title);
+        remove_slot(o, index);
+        relayout(o);
+      }
+    }
+    EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => {
+      let top_level = unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd;
+      if index.is_none() && top_level && !o.pending_windows.iter().any(|(h, _)| *h == hwnd) {
+        o.pending_windows.push((hwnd, Instant::now()));
+        unsafe {
+          SetTimer(
+            Some(o.hwnd),
+            NEW_WINDOWS_TIMER,
+            NEW_WINDOW_DELAY.as_millis() as u32,
+            None,
+          );
+        }
+      }
+    }
+    EVENT_OBJECT_NAMECHANGE => {
+      if let Some(index) = index {
+        retitle(o, index);
+      }
+    }
+    _ => {}
+  }
+}
+
+/// Updates a window's title, redrawing its card if it has one, and whether
+/// it matches the filter.
+fn retitle(o: &mut Overlay, index: usize) {
+  let title = enumerate::title(o.slots[index].window.hwnd);
+  let slot = &mut o.slots[index];
+  if title == slot.window.title {
+    return;
+  }
+  slot.window.title = title;
+  if let Content::Card(card) = &mut slot.content {
+    // Forces a redraw at the same size.
+    card.drawn_width = 0.0;
+    redraw_resized_cards(o);
+  }
+  update_filter(o);
+}
+
+/// Adds the windows that appeared at least `NEW_WINDOW_DELAY` ago, if
+/// they belong in the overview.
+fn on_new_windows() {
+  with(|o| {
+    unsafe {
+      let _ = KillTimer(Some(o.hwnd), NEW_WINDOWS_TIMER);
+    }
+    let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut o.pending_windows)
+      .into_iter()
+      .partition(|(_, at)| at.elapsed() >= NEW_WINDOW_DELAY);
+    o.pending_windows = waiting;
+    if !o.pending_windows.is_empty() {
+      unsafe {
+        SetTimer(
+          Some(o.hwnd),
+          NEW_WINDOWS_TIMER,
+          NEW_WINDOW_DELAY.as_millis() as u32,
+          None,
+        );
+      }
+    }
+    let closing = o.animation.as_ref().is_some_and(|a| a.to < 0.5);
+    if closing || o.handing_off {
+      return;
+    }
+    for (hwnd, _) in due {
+      if o.slots.iter().any(|s| s.window.hwnd == hwnd) {
+        continue;
+      }
+      if let Ok(window) = enumerate::window(hwnd, o.include_minimized) {
+        add_window(o, window);
+      }
+    }
+  });
+}
+
 pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
   // Reopening while closing: reverse from wherever it is.
   if is_visible() {
@@ -1583,6 +1808,7 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
   let ok = with(|o| -> Result<()> {
     o.animate = animate;
     o.previews = previews;
+    o.include_minimized = include_minimized;
     o.area = area;
     o.gap = gap;
     o.relayout = Fade::at(1.0);
@@ -1700,7 +1926,23 @@ pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
   }
   // The overview shows thumbnails straight away; captures take over as each
   // starts, so starting them doesn't delay it opening.
-  with(start_captures);
+  with(|o| {
+    start_captures(o);
+    watch_windows(o);
+  });
+}
+
+/// Starts capturing one window that appeared while the overview is open, if
+/// previews are captured.
+fn start_capture(o: &mut Overlay, hwnd: HWND) {
+  if o.previews != Previews::Capture {
+    return;
+  }
+  let Some(capturer) = o.scene.as_ref().and_then(|s| s.capturer.as_ref()) else {
+    return;
+  };
+  let rx = capturer.start_all(vec![hwnd], o.hwnd, WM_CAPTURES_STARTED, WM_CAPTURE_FRAMES);
+  o.late_capture_rx.push(rx);
 }
 
 /// Starts capturing every thumbnailed window on the worker thread, if
@@ -1732,11 +1974,19 @@ fn start_captures(o: &mut Overlay) {
 fn on_captures_started() {
   let stale = with(|o| {
     let mut stale = Vec::new();
-    let Some(rx) = &o.capture_rx else {
-      return stale;
-    };
-    let received: Vec<_> = rx.try_iter().collect();
-    for (handle, started) in received {
+    // Windows that appeared later aren't counted towards the startup log.
+    let late: Vec<_> = o
+      .late_capture_rx
+      .iter()
+      .flat_map(|rx| rx.try_iter().collect::<Vec<_>>())
+      .map(|item| (item, false))
+      .collect();
+    let initial: Vec<_> = o
+      .capture_rx
+      .as_ref()
+      .map(|rx| rx.try_iter().map(|item| (item, true)).collect())
+      .unwrap_or_default();
+    for ((handle, started), counted) in initial.into_iter().chain(late) {
       let hwnd = HWND(handle as _);
       let title = o
         .slots
@@ -1752,7 +2002,7 @@ fn on_captures_started() {
         // E.g. an elevated window while vista isn't; its thumbnail stays.
         Err(e) => log!("capturing {:?} failed: {e}", title.unwrap_or_default()),
       }
-      if let Some((_, remaining)) = &mut o.capture_start {
+      if counted && let Some((_, remaining)) = &mut o.capture_start {
         *remaining -= 1;
       }
     }
@@ -1930,7 +2180,7 @@ fn finish_close() {
     // Still handing off, so the deactivation this causes is ignored.
     focus(target);
   }
-  let (hwnd, top_hwnd, slots, capture_rx) = with(|o| {
+  let (hwnd, top_hwnd, slots, capture_rx, late_capture_rx) = with(|o| {
     o.animation = None;
     o.openness = 0.0;
     o.highlight = None;
@@ -1940,13 +2190,20 @@ fn finish_close() {
     o.capture_began = None;
     o.captures_live_at.set(None);
     o.handover_pending.set(false);
+    o.pending_windows.clear();
+    for hook in o.window_hooks.drain(..) {
+      unsafe {
+        let _ = UnhookWinEvent(hook);
+      }
+    }
     // Taken out to be dropped (stopping the captures) once the overlay's
-    // state is free; dropping the receiver also stops the worker.
+    // state is free; dropping the receivers also stops the workers.
     (
       o.hwnd,
       o.top_hwnd,
       std::mem::take(&mut o.slots),
       o.capture_rx.take(),
+      std::mem::take(&mut o.late_capture_rx),
     )
   });
   for slot in &slots {
@@ -1964,11 +2221,13 @@ fn finish_close() {
   unsafe {
     let _ = KillTimer(Some(hwnd), CARET_TIMER);
     let _ = KillTimer(Some(hwnd), HANDOVER_TIMER);
+    let _ = KillTimer(Some(hwnd), NEW_WINDOWS_TIMER);
     let _ = ShowWindow(top_hwnd, SW_HIDE);
     let _ = ShowWindow(hwnd, SW_HIDE);
   }
   drop(slots);
   drop(capture_rx);
+  drop(late_capture_rx);
   with(|o| {
     if let Some(scene) = &o.scene {
       unsafe {
@@ -2470,24 +2729,24 @@ fn on_pending_events() {
   }
 }
 
-/// A window event from a process with a window we asked to close:
-/// - that window was destroyed or hidden: it's closed, so drop its slot;
-/// - one of its own windows appeared: it's asking something (e.g. "save
-///   changes?"), so close the overlay and bring that forward.
+/// A window event, either from the watch on every window (see
+/// `on_any_window_event`), or from a process with a window we asked to
+/// close: if one of its own windows appeared, it's asking something (e.g.
+/// "save changes?"), so close the overlay and bring that forward.
 ///
 /// Anything else, including a question asked inside the window itself, is
-/// left alone; the live thumbnail shows it.
+/// left alone; the live preview shows it.
 fn on_window_event(hook: HWINEVENTHOOK, event: u32, hwnd: HWND) {
   let prompt = with(|o| {
+    if o.window_hooks.contains(&hook) {
+      on_any_window_event(o, event, hwnd);
+      return None;
+    }
+    // Watching a window asked to close (its closing is seen by the watch on
+    // every window).
     let index = o.slots.iter().position(|s| s.watch == Some(hook))?;
     let target = o.slots[index].window.hwnd;
     match event {
-      EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE if hwnd == target => {
-        log!("{:?} closed", o.slots[index].window.title);
-        remove_slot(o, index);
-        relayout(o);
-        None
-      }
       EVENT_OBJECT_SHOW
         if hwnd != target && unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } == target =>
       {
@@ -2953,6 +3212,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
     WM_TIMER if wparam.0 == HANDOVER_TIMER => {
       on_handover();
+      LRESULT(0)
+    }
+    WM_TIMER if wparam.0 == NEW_WINDOWS_TIMER => {
+      on_new_windows();
       LRESULT(0)
     }
     WM_CHAR => {
