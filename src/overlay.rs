@@ -252,6 +252,43 @@ struct Slot {
   capture: RefCell<Option<capture::Capture>>,
 }
 
+impl Slot {
+  /// A slot for `window` that rests at `to` in the overview. `visible` is
+  /// whether it matches the filter; `work` is its monitor's work area.
+  fn new(
+    window: WindowInfo,
+    layout_rect: Rect,
+    from: RectF,
+    to: RectF,
+    content: Content,
+    visible: bool,
+    work: Rect,
+  ) -> Slot {
+    let radius = if window.minimized {
+      0.0
+    } else {
+      corners::radius(window.hwnd, window.rect, work)
+    };
+    Slot {
+      capture_request: capture::Request::new(window.hwnd),
+      window,
+      layout_rect,
+      from,
+      to,
+      prev_to: to,
+      content,
+      lift: Fade::default(),
+      watch: None,
+      hosted_close: false,
+      visible,
+      shown: Fade::at(if visible { 1.0 } else { 0.0 }),
+      radius,
+      caps: RefCell::default(),
+      capture: RefCell::default(),
+    }
+  }
+}
+
 struct Animation {
   landing_presented: bool,
   detail_from: f32,
@@ -412,6 +449,19 @@ fn scale(dpi: u32, px: i32) -> i32 {
 
 fn ease_out_cubic(t: f32) -> f32 {
   1.0 - (1.0 - t).powi(3)
+}
+
+/// A visual's transform: scaled by `s` with its top-left at (`left`, `top`).
+fn scaled_at(s: f32, left: f32, top: f32) -> Matrix4x4 {
+  Matrix4x4 {
+    m11: s,
+    m22: s,
+    m33: 1.0,
+    m44: 1.0,
+    m41: left,
+    m42: top,
+    ..Default::default()
+  }
 }
 
 pub fn create() -> Result<()> {
@@ -1449,16 +1499,7 @@ fn apply(o: &Overlay, openness: f32) {
           let base = slot_rect(o, slot, openness);
           for (visual, rect) in [(&card.frame, r), (&card.face, base)] {
             let s = rect.width / card.drawn_width;
-            let m = Matrix4x4 {
-              m11: s,
-              m22: s,
-              m33: 1.0,
-              m44: 1.0,
-              m41: rect.left,
-              m42: rect.top,
-              ..Default::default()
-            };
-            let _ = visual.SetTransform2(&m);
+            let _ = visual.SetTransform2(&scaled_at(s, rect.left, rect.top));
             let _ = visual.SetOpacity2(openness * shown);
           }
         }
@@ -1517,15 +1558,7 @@ fn place_capture(
   } else {
     r.width / capture.drawn.0.max(1) as f32
   };
-  let m = Matrix4x4 {
-    m11: s,
-    m22: s,
-    m33: 1.0,
-    m44: 1.0,
-    m41: r.left.round(),
-    m42: r.top.round(),
-    ..Default::default()
-  };
+  let m = scaled_at(s, r.left.round(), r.top.round());
   let show = show && capture.ready() && opacity > 0.0;
   unsafe {
     let _ = capture.visual.SetTransform2(&m);
@@ -1691,31 +1724,20 @@ fn add_window(o: &mut Overlay, window: WindowInfo) {
     (RectF::from(layout_rect), content)
   };
   let visible = search::matches(&o.field.text(), &window.title, &window.process);
-  let radius = if window.minimized {
-    0.0
-  } else {
-    corners::radius(window.hwnd, window.rect, enumerate::primary_monitor().work)
-  };
+  let work = enumerate::primary_monitor().work;
   log!("{:?} appeared", window.title);
   let hwnd = window.hwnd;
   let captured = !window.minimized;
-  o.slots.push(Slot {
-    capture_request: capture::Request::new(hwnd),
+  // It starts where it is; `relayout` gives it a place in the grid.
+  o.slots.push(Slot::new(
     window,
     layout_rect,
     from,
-    to: from,
-    prev_to: from,
+    from,
     content,
-    lift: Fade::default(),
-    watch: None,
-    hosted_close: false,
     visible,
-    shown: Fade::at(if visible { 1.0 } else { 0.0 }),
-    radius,
-    caps: RefCell::default(),
-    capture: RefCell::default(),
-  });
+    work,
+  ));
   // It's the newest window, so on top, below any always-on-top ones.
   let last = o.slots.len() - 1;
   raise(o, last);
@@ -2026,27 +2048,15 @@ pub fn show(config: &Config) {
         };
         (RectF::from(to_client(window.rect)), content)
       };
-      slots.push(Slot {
-        capture_request: capture::Request::new(window.hwnd),
-        window: window.clone(),
-        layout_rect: to_client(window.rect),
+      slots.push(Slot::new(
+        window.clone(),
+        to_client(window.rect),
         from,
         to,
-        prev_to: to,
         content,
-        lift: Fade::default(),
-        watch: None,
-        hosted_close: false,
-        visible: true,
-        shown: Fade::at(1.0),
-        radius: if window.minimized {
-          0.0
-        } else {
-          corners::radius(window.hwnd, window.rect, monitor.work)
-        },
-        caps: RefCell::default(),
-        capture: RefCell::default(),
-      });
+        true,
+        monitor.work,
+      ));
     }
     o.slots = slots;
     o.field.clear();
@@ -2848,11 +2858,17 @@ fn hand_off(target: HWND) {
   close();
 }
 
+/// Where a mouse message happened, in client coordinates.
+fn mouse_point(lparam: LPARAM) -> (f32, f32) {
+  let x = (lparam.0 & 0xFFFF) as i16 as f32;
+  let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+  (x, y)
+}
+
 /// A press in the search box's text puts the caret there (Shift extends the
 /// selection) and starts a drag to select. Returns whether it did.
 fn on_button_down(lparam: LPARAM) -> bool {
-  let x = (lparam.0 & 0xFFFF) as i16 as f32;
-  let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+  let (x, y) = mouse_point(lparam);
   let started = with(|o| {
     if o.handing_off || search_hit(o, x, y) != SearchHit::Box {
       return false;
@@ -2887,8 +2903,7 @@ fn end_drag() -> bool {
 
 /// A double-click in the search box's text selects the word under it.
 fn on_double_click(lparam: LPARAM) {
-  let x = (lparam.0 & 0xFFFF) as i16 as f32;
-  let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+  let (x, y) = mouse_point(lparam);
   with(|o| {
     if o.handing_off || search_hit(o, x, y) != SearchHit::Box {
       return;
@@ -2902,8 +2917,7 @@ fn on_double_click(lparam: LPARAM) {
 }
 
 fn on_click(lparam: LPARAM) {
-  let x = (lparam.0 & 0xFFFF) as i16 as f32;
-  let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+  let (x, y) = mouse_point(lparam);
   let (handing_off, search, hit) =
     with(|o| (o.handing_off, search_hit(o, x, y), hit_test(o, x, y)));
   if handing_off {
@@ -3626,8 +3640,7 @@ enum KeyAction {
 }
 
 fn on_middle_click(lparam: LPARAM) {
-  let x = (lparam.0 & 0xFFFF) as i16 as f32;
-  let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+  let (x, y) = mouse_point(lparam);
   let target = with(|o| {
     if o.handing_off || o.animation.is_some() {
       return None;
