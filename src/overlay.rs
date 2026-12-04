@@ -318,7 +318,9 @@ struct Overlay {
   hwnd: HWND,
   ui_hwnd: HWND,
   stack: Stack,
-  work: Rect,
+  /// The overlay's rect on screen, to which client coordinates are relative:
+  /// the monitor, or its work area if the taskbar stays visible.
+  origin: Rect,
   detail_alpha: f32,
   dirty_stack: bool,
   detail_hooks: Vec<HWINEVENTHOOK>,
@@ -494,7 +496,7 @@ pub fn create() -> Result<()> {
       hwnd,
       ui_hwnd,
       stack: Stack::default(),
-      work: Rect::default(),
+      origin: Rect::default(),
       detail_alpha: 0.0,
       dirty_stack: false,
       detail_hooks: Vec::new(),
@@ -1390,7 +1392,7 @@ fn slot_rect(o: &Overlay, slot: &Slot, openness: f32) -> RectF {
 /// Positions everything for the given openness and commits the frame.
 fn apply(o: &Overlay, openness: f32) {
   let Some(scene) = &o.scene else { return };
-  o.stack.details(o.work, o.detail_alpha);
+  o.stack.details(o.origin, o.detail_alpha);
   let lift = scale(unsafe { GetDpiForWindow(o.hwnd) }, HOVER_LIFT) as f32;
   let live = capture_switch(o);
   let showing = captures_showing(o, openness, lift, live, false);
@@ -1428,11 +1430,11 @@ fn apply(o: &Overlay, openness: f32) {
             show_capture && landing.as_ref().is_none_or(|safe| safe[i]) && complete;
           if let Some(layer) = o.stack.moving(slot.window.hwnd) {
             let mut screen = Rect::from(r.to_rect());
-            screen.left += o.work.left;
-            screen.right += o.work.left;
-            screen.top += o.work.top;
-            screen.bottom += o.work.top;
-            layer.place(screen, o.work, if hide_thumbnail { 0.0 } else { opacity });
+            screen.left += o.origin.left;
+            screen.right += o.origin.left;
+            screen.top += o.origin.top;
+            screen.bottom += o.origin.top;
+            layer.place(screen, o.origin, if hide_thumbnail { 0.0 } else { opacity });
           }
           let caps = if hide_thumbnail || openness < 1.0 {
             0.0
@@ -1586,8 +1588,8 @@ fn captures_showing(
       && (o.detail_alpha > 0.0 || through_landing)
     {
       let mut r = RectF::from(source.frame);
-      r.left -= o.work.left as f32;
-      r.top -= o.work.top as f32;
+      r.left -= o.origin.left as f32;
+      r.top -= o.origin.top as f32;
       above.push((r, None));
     }
     if source.role != Role::Moving {
@@ -1965,7 +1967,7 @@ pub fn show(config: &Config) {
 
   let ok = with(|o| -> Result<()> {
     o.animate = animate;
-    o.work = origin;
+    o.origin = origin;
     o.detail_alpha = if animate { 1.0 } else { 0.0 };
     let mut sources: Vec<_> = inventory.surfaces.into_iter().rev().collect();
     // A window wholly behind the taskbar can still have a visible grid slot.
@@ -2321,7 +2323,7 @@ fn sync_stack(
   let mon = monitor.rect;
   let work = monitor.work;
   let dock = sources.iter().enumerate().find_map(|(i, s)| {
-    if s.role != Role::Taskbar || o.work != mon {
+    if s.role != Role::Taskbar || o.origin != mon {
       return None;
     }
     let strip = s.frame.intersection(mon)?;
@@ -2375,7 +2377,7 @@ fn sync_stack(
 
 fn refresh_stack() {
   // Enumeration calls into Win32. It may dispatch window events.
-  let (area, below) = with(|o| (o.work, o.yielding_focus.then_some(o.hwnd)));
+  let (area, below) = with(|o| (o.origin, o.yielding_focus.then_some(o.hwnd)));
   let monitor = enumerate::primary_monitor();
   let mut sources = enumerate::surfaces(monitor, area, below);
   sources.reverse();
@@ -2397,8 +2399,8 @@ fn refresh_stack() {
         }
         slot.window.rect = s.frame;
         slot.from = RectF {
-          left: (s.frame.left - o.work.left) as f32,
-          top: (s.frame.top - o.work.top) as f32,
+          left: (s.frame.left - o.origin.left) as f32,
+          top: (s.frame.top - o.origin.top) as f32,
           width: s.frame.width() as f32,
           height: s.frame.height() as f32,
         };

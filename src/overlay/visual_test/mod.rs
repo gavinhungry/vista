@@ -132,8 +132,8 @@ fn overview() {
     let grid = slot_rect(o, slot, 1.0);
     let scale = grid.width / slot.from.width;
     (
-      o.work.left + (grid.left + 8.0 * scale) as i32,
-      o.work.top + (grid.top + 102.0 * scale) as i32,
+      o.origin.left + (grid.left + 8.0 * scale) as i32,
+      o.origin.top + (grid.top + 102.0 * scale) as i32,
       (165.0 * scale) as i32,
     )
   });
@@ -174,8 +174,8 @@ fn overview() {
       );
     }
     (
-      o.work.left + (r.left + r.width * 0.75) as i32,
-      o.work.top + (r.top + r.height * 0.75) as i32,
+      o.origin.left + (r.left + r.width * 0.75) as i32,
+      o.origin.top + (r.top + r.height * 0.75) as i32,
     )
   });
   assert_eq!(
@@ -276,10 +276,10 @@ fn overview() {
       let r = slot_rect(o, slot, o.openness);
       // Lower-right solid red patch; stays clear of the stationary tool.
       Rect {
-        left: o.work.left + (r.left + r.width * 0.56) as i32,
-        top: o.work.top + (r.top + r.height * 0.6) as i32,
-        right: o.work.left + (r.left + r.width * 0.93) as i32,
-        bottom: o.work.top + (r.top + r.height * 0.92) as i32,
+        left: o.origin.left + (r.left + r.width * 0.56) as i32,
+        top: o.origin.top + (r.top + r.height * 0.6) as i32,
+        right: o.origin.left + (r.left + r.width * 0.93) as i32,
+        bottom: o.origin.top + (r.top + r.height * 0.92) as i32,
       }
     })
   };
@@ -353,7 +353,7 @@ fn overview() {
   close();
   show(&immediate);
   assert_eq!(with(|o| (o.openness, o.detail_alpha)), before);
-  let fallback = enumerate::surfaces(enumerate::primary_monitor(), with(|o| o.work), None)
+  let fallback = enumerate::surfaces(enumerate::primary_monitor(), with(|o| o.origin), None)
     .into_iter()
     .rev()
     .filter(|s| s.role != Role::Desktop)
@@ -808,8 +808,8 @@ fn calculator_close() {
   let covered = |o: &Overlay, x: i32, y: i32| {
     o.slots.iter().any(|s| {
       let r = slot_rect(o, s, o.openness).grown(22.0);
-      let x = (x - o.work.left) as f32;
-      let y = (y - o.work.top) as f32;
+      let x = (x - o.origin.left) as f32;
+      let y = (y - o.origin.top) as f32;
       x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height
     })
   };
