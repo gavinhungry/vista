@@ -52,11 +52,20 @@ changes.
 | `hotkey`            | `"win+shift+o"` | Global hotkey (see below)                              |
 | `include_minimized` | `true`          | Show minimized windows                                 |
 | `animations`        | `"system"`      | `"system"` follows Windows' setting, or `"on"`/`"off"` |
+| `previews`          | `"capture"`     | `"capture"` or `"thumbnails"` (see below)              |
 
 Hotkeys are modifiers (`win`, `shift`, `ctrl`, `alt`) joined with `+` to a key,
 e.g. `"ctrl+alt+space"`. Keys can be letters, digits, `F1`-`F24`, or names like
 `space`, `tab`, `esc`, `home`, `pageup` and `left`. At least one modifier is
 required, except for `F13`-`F24`, which can be used on their own (`"F13"`).
+
+With `previews = "capture"`, vista captures each window and scales it itself,
+which is sharper than Windows' own thumbnails. It uses roughly 10-15 MB of GPU
+memory per window while the overview is open. `"thumbnails"` uses Windows'
+thumbnails instead: lighter, but softer when windows are scaled down. Capture
+falls back to thumbnails for any window it can't capture, or entirely if
+"Screenshot borders" access for vista is turned off in Windows' privacy
+settings.
 
 Development
 -----------

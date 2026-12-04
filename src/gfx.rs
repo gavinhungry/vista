@@ -31,7 +31,7 @@ use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
 
 pub struct Gfx {
-  d3d: ID3D11Device,
+  pub d3d: ID3D11Device,
   /// Device context for offscreen work (not tied to a surface).
   pub dc: ID2D1DeviceContext,
   pub dcomp: IDCompositionDesktopDevice,

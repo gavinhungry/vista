@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod capture;
 mod config;
 mod corners;
 mod enumerate;
@@ -99,11 +100,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
       if overlay::is_open() {
         overlay::close();
       } else {
-        let (include_minimized, animations) = APP.with_borrow(|app| {
+        let (include_minimized, animations, previews) = APP.with_borrow(|app| {
           let c = &app.as_ref().unwrap().config;
-          (c.include_minimized, c.animations)
+          (c.include_minimized, c.animations, c.previews)
         });
-        overlay::show(include_minimized, animations.enabled());
+        overlay::show(include_minimized, animations.enabled(), previews);
       }
       LRESULT(0)
     }

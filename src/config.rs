@@ -15,6 +15,10 @@ include_minimized = true
 # Animations: "system" follows Windows' "Animation effects" setting,
 # "on" or "off" overrides it. Default: "system"
 animations = "system"
+# Window previews: "capture" draws them from captures of each window, scaled
+# sharply; "thumbnails" uses Windows' own live thumbnails, which are lighter on
+# GPU memory but softer. Default: "capture"
+previews = "capture"
 "#;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -48,12 +52,25 @@ impl Animations {
   }
 }
 
+/// How window previews are drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Previews {
+  /// Captured with Windows.Graphics.Capture and scaled by vista, falling
+  /// back to DWM thumbnails per window when capture isn't available.
+  #[default]
+  Capture,
+  /// DWM thumbnails only.
+  Thumbnails,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
   hotkey: String,
   include_minimized: bool,
   animations: Animations,
+  previews: Previews,
 }
 
 impl Default for RawConfig {
@@ -62,6 +79,7 @@ impl Default for RawConfig {
       hotkey: "win+shift+o".into(),
       include_minimized: true,
       animations: Animations::System,
+      previews: Previews::Capture,
     }
   }
 }
@@ -71,6 +89,7 @@ pub struct Config {
   pub hotkey: Hotkey,
   pub include_minimized: bool,
   pub animations: Animations,
+  pub previews: Previews,
 }
 
 impl Default for Config {
@@ -80,6 +99,7 @@ impl Default for Config {
       hotkey: raw.hotkey.parse().expect("default hotkey is valid"),
       include_minimized: raw.include_minimized,
       animations: raw.animations,
+      previews: raw.previews,
     }
   }
 }
@@ -115,5 +135,6 @@ pub fn load() -> Result<Config, String> {
     hotkey,
     include_minimized: raw.include_minimized,
     animations: raw.animations,
+    previews: raw.previews,
   })
 }

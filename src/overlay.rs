@@ -3,6 +3,7 @@
 //! DirectComposition; DWM composites the thumbnails above it.
 
 use std::cell::{Cell, RefCell};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -59,6 +60,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
 
+use crate::capture;
+use crate::config::Previews;
 use crate::corners;
 use crate::enumerate::{self, Rect, WindowInfo};
 use crate::gfx::{self, Gfx};
@@ -111,6 +114,15 @@ const SEARCH_PLACEHOLDER: &str = "Type to filter windows";
 const CARET_TIMER: usize = 1;
 /// Posted to handle window events queued while vista was busy.
 const WM_PENDING_EVENTS: u32 = WM_APP + 1;
+/// Posted by the capture worker as each window's capture starts, and when
+/// captures have new frames.
+const WM_CAPTURES_STARTED: u32 = WM_APP + 2;
+const WM_CAPTURE_FRAMES: u32 = WM_APP + 3;
+/// Fires once captures have shown long enough to hide their thumbnails.
+const HANDOVER_TIMER: usize = 2;
+/// Longest captures wait for each other before switching over from
+/// thumbnails anyway; see `capture_switch`.
+const CAPTURE_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy)]
 struct RectF {
@@ -142,6 +154,13 @@ impl RectF {
       width: self.width + dw,
       height: self.height + dh,
     }
+  }
+
+  fn intersects(&self, other: &RectF) -> bool {
+    self.left < other.left + other.width
+      && other.left < self.left + self.width
+      && self.top < other.top + other.height
+      && other.top < self.top + self.height
   }
 
   fn to_rect(self) -> RECT {
@@ -203,6 +222,9 @@ struct Slot {
   /// thumbnail's square corners; see corners.rs.
   radius: f32,
   caps: RefCell<Vec<corners::Cap>>,
+  /// The window captured and scaled by vista, shown over its thumbnail once
+  /// it has a frame; see capture.rs.
+  capture: RefCell<Option<capture::Capture>>,
 }
 
 struct Animation {
@@ -234,9 +256,12 @@ struct Scene {
   blurred: IDCompositionVisual3,
   cards: IDCompositionVisual3,
   search: IDCompositionVisual3,
-  /// Root of the corner caps, in the window above the overlay.
-  _caps_target: IDCompositionTarget,
-  caps: IDCompositionVisual3,
+  /// Root of what's drawn above the thumbnails, in the window above the
+  /// overlay: captured previews and corner caps.
+  _top_target: IDCompositionTarget,
+  top: IDCompositionVisual3,
+  /// For captured previews; `None` if capture isn't available.
+  capturer: Option<capture::Capturer>,
   backdrop: Option<Backdrop>,
 }
 
@@ -290,8 +315,9 @@ struct Overlay {
   field: Field,
   high_surrogate: Option<u16>,
   search: Option<SearchBox>,
-  /// Window above the overlay for the thumbnails' corner caps.
-  caps_hwnd: HWND,
+  /// Window just above the overlay, for what must be drawn over DWM
+  /// thumbnails: captured previews and the thumbnails' corner caps.
+  top_hwnd: HWND,
   /// Where the backdrop is drawn, in client coordinates.
   backdrop_offset: (f32, f32),
   /// Whether the blinking caret is currently shown.
@@ -301,6 +327,18 @@ struct Overlay {
   /// Set while the mouse button is held after pressing in the search box,
   /// to select text by dragging.
   dragging: bool,
+  /// How previews are drawn this time the overview is open.
+  previews: Previews,
+  /// Captures being started on the worker thread, and when that began and
+  /// for how many windows, to log how long it took.
+  capture_rx: Option<Receiver<(isize, Result<capture::Started>)>>,
+  capture_start: Option<(Instant, usize)>,
+  /// When captures began starting, and when they switched over from
+  /// thumbnails; see `capture_switch`.
+  capture_began: Option<Instant>,
+  captures_live_at: Cell<Option<Instant>>,
+  /// Whether the handover timer is set; see `HANDOVER_TIMER`.
+  handover_pending: Cell<bool>,
 }
 
 thread_local! {
@@ -310,6 +348,9 @@ thread_local! {
   /// Window events that arrived while vista was busy; see `win_event`.
   static PENDING_EVENTS: RefCell<Vec<(HWINEVENTHOOK, u32, HWND)>> =
     const { RefCell::new(Vec::new()) };
+  /// Captures of removed windows, stopped once vista is done with the
+  /// overlay's state, since stopping one can process messages.
+  static DEFERRED_CAPTURES: RefCell<Vec<capture::Capture>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> R {
@@ -354,22 +395,24 @@ pub fn create() -> Result<()> {
       Some(instance.into()),
       None,
     )?;
-    // Covers the thumbnails' corners; see corners.rs. Owned by the overlay
-    // so it stays just above it, and transparent to the mouse.
-    let caps_class = w!("vista.corners");
+    // For what must be drawn over DWM thumbnails, which cover all of the
+    // overlay's own content: captured previews (capture.rs) and corner caps
+    // (corners.rs). Owned by the overlay so it stays just above it, and
+    // transparent to the mouse.
+    let top_class = w!("vista.top");
     let wc = WNDCLASSW {
-      lpfnWndProc: Some(caps_wndproc),
+      lpfnWndProc: Some(top_wndproc),
       hInstance: instance.into(),
-      lpszClassName: caps_class,
+      lpszClassName: top_class,
       ..Default::default()
     };
     if RegisterClassW(&wc) == 0 {
       return Err(windows::core::Error::from_thread());
     }
-    let caps_hwnd = CreateWindowExW(
+    let top_hwnd = CreateWindowExW(
       WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-      caps_class,
-      w!("Vista corners"),
+      top_class,
+      w!("Vista previews"),
       WS_POPUP,
       0,
       0,
@@ -383,11 +426,17 @@ pub fn create() -> Result<()> {
     OVERLAY_HWND.set(hwnd);
     OVERLAY.set(Some(Overlay {
       hwnd,
-      caps_hwnd,
+      top_hwnd,
       backdrop_offset: (0.0, 0.0),
       caret_on: true,
       search_hover: SearchHit::Outside,
       dragging: false,
+      previews: Previews::default(),
+      capture_rx: None,
+      capture_start: None,
+      capture_began: None,
+      captures_live_at: Cell::new(None),
+      handover_pending: Cell::new(false),
       scene: None,
       slots: Vec::new(),
       openness: 0.0,
@@ -410,7 +459,7 @@ pub fn create() -> Result<()> {
   Ok(())
 }
 
-fn build_scene(hwnd: HWND, caps_hwnd: HWND) -> Result<Scene> {
+fn build_scene(hwnd: HWND, top_hwnd: HWND) -> Result<Scene> {
   let gfx = Gfx::new()?;
   let target = gfx.target(hwnd)?;
   let root = gfx.visual()?;
@@ -418,16 +467,17 @@ fn build_scene(hwnd: HWND, caps_hwnd: HWND) -> Result<Scene> {
   let blurred = gfx.visual()?;
   let cards = gfx.visual()?;
   let search = gfx.visual()?;
-  let caps_target = gfx.target(caps_hwnd)?;
-  let caps = gfx.visual()?;
+  let top_target = gfx.target(top_hwnd)?;
+  let top = gfx.visual()?;
   unsafe {
     root.AddVisual(&sharp, true, None)?;
     root.AddVisual(&blurred, true, &sharp)?;
     root.AddVisual(&cards, true, &blurred)?;
     root.AddVisual(&search, true, &cards)?;
     target.SetRoot(&root)?;
-    caps_target.SetRoot(&caps)?;
+    top_target.SetRoot(&top)?;
   }
+  let capturer = capture::Capturer::new(&gfx);
   Ok(Scene {
     gfx,
     _target: target,
@@ -435,8 +485,9 @@ fn build_scene(hwnd: HWND, caps_hwnd: HWND) -> Result<Scene> {
     blurred,
     cards,
     search,
-    _caps_target: caps_target,
-    caps,
+    _top_target: top_target,
+    top,
+    capturer,
     backdrop: None,
   })
 }
@@ -449,7 +500,7 @@ fn ensure_scene(o: &mut Overlay) -> Result<&mut Scene> {
     o.scene = None;
   }
   if o.scene.is_none() {
-    o.scene = Some(build_scene(o.hwnd, o.caps_hwnd)?);
+    o.scene = Some(build_scene(o.hwnd, o.top_hwnd)?);
   }
   Ok(o.scene.as_mut().unwrap())
 }
@@ -1282,10 +1333,19 @@ fn slot_rect(o: &Overlay, slot: &Slot, openness: f32) -> RectF {
 fn apply(o: &Overlay, openness: f32) {
   let Some(scene) = &o.scene else { return };
   let lift = scale(unsafe { GetDpiForWindow(o.hwnd) }, HOVER_LIFT) as f32;
+  let (live, handed_over) = capture_switch(o);
+  let showing = captures_showing(o, openness, lift, live);
+  if live && !handed_over && !o.handover_pending.get() {
+    o.handover_pending.set(true);
+    let ms = capture::HANDOVER.as_millis() as u32 + 10;
+    unsafe {
+      SetTimer(Some(o.hwnd), HANDOVER_TIMER, ms, None);
+    }
+  }
   unsafe {
     let _ = scene.blurred.SetOpacity2(openness);
     let _ = scene.search.SetOpacity2(openness);
-    for slot in &o.slots {
+    for (slot, &show_capture) in o.slots.iter().zip(&showing) {
       let r = slot_rect(o, slot, openness).grown(lift * slot.lift.current());
       let shown = slot.shown.current();
       match &slot.content {
@@ -1293,14 +1353,27 @@ fn apply(o: &Overlay, openness: f32) {
           // Filtered-out windows fade back in as they return to their real
           // positions, so the desktop is whole again once closed.
           let opacity = shown.max(1.0 - openness);
+          // A showing capture covers the thumbnail, which (with its corner
+          // caps) is hidden once captures have shown for `HANDOVER`.
+          place_capture(scene, slot, r, opacity, show_capture);
+          let hide_thumbnail = show_capture && handed_over;
           let props = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY,
             rcDestination: r.to_rect(),
-            opacity: (opacity * 255.0).round() as u8,
+            opacity: if hide_thumbnail {
+              0
+            } else {
+              (opacity * 255.0).round() as u8
+            },
             ..Default::default()
           };
           let _ = DwmUpdateThumbnailProperties(*thumb, &props);
-          update_caps(o, scene, slot, r, openness * shown);
+          let caps = if hide_thumbnail {
+            0.0
+          } else {
+            openness * shown
+          };
+          update_caps(o, scene, slot, r, caps);
         }
         Content::Card(card) => {
           // The background grows on hover; the icon and title don't, so they
@@ -1326,6 +1399,105 @@ fn apply(o: &Overlay, openness: f32) {
     }
     let _ = scene.gfx.dcomp.Commit();
   }
+  // Captures may have just drawn their first frames; if that completes the
+  // set, switch over now rather than waiting for the next update, which a
+  // static window never sends.
+  if !live && capture_switch(o).0 {
+    apply(o, openness);
+  }
+}
+
+/// Draws a slot's capture, if it has one, at `r`, the size it's shown at
+/// (rounded), so it's never resampled: it's only positioned, on whole
+/// pixels. Drawn even while hidden, so it's ready when shown. Shown only if
+/// `show`.
+fn place_capture(scene: &Scene, slot: &Slot, r: RectF, opacity: f32, show: bool) {
+  let mut capture = slot.capture.borrow_mut();
+  let Some(capture) = capture.as_mut() else {
+    return;
+  };
+  let size = (r.width.round() as i32, r.height.round() as i32);
+  let scale = r.width / slot.window.rect.width().max(1) as f32;
+  if let Err(e) = capture.draw(
+    &scene.gfx,
+    size,
+    slot.radius * scale,
+    corners::BORDER_ALLOWANCE * scale,
+  ) {
+    log!("drawing capture of {:?} failed: {e}", slot.window.title);
+  }
+  // Scaled only if drawing at this size failed.
+  let s = if capture.drawn == size {
+    1.0
+  } else {
+    r.width / capture.drawn.0.max(1) as f32
+  };
+  let m = Matrix4x4 {
+    m11: s,
+    m22: s,
+    m33: 1.0,
+    m44: 1.0,
+    m41: r.left.round(),
+    m42: r.top.round(),
+    ..Default::default()
+  };
+  let show = show && capture.ready();
+  unsafe {
+    let _ = capture.visual.SetTransform2(&m);
+    let _ = capture.visual.SetOpacity2(if show { opacity } else { 0.0 });
+  }
+}
+
+/// Whether captures are showing over their thumbnails yet, and whether
+/// they've been showing long enough to hide the thumbnails (`HANDOVER`).
+///
+/// They all switch over together, once every window's capture has a frame
+/// (or failed), or after `CAPTURE_WAIT`: captures are drawn above every
+/// thumbnail, so one showing while an overlapping window above it is still
+/// a thumbnail would cover that window.
+fn capture_switch(o: &Overlay) -> (bool, bool) {
+  let Some(began) = o.capture_began else {
+    return (false, false);
+  };
+  if o.captures_live_at.get().is_none() {
+    let all_ready = o.capture_start.is_none()
+      && o
+        .slots
+        .iter()
+        .all(|s| s.capture.borrow().as_ref().is_none_or(|c| c.ready()));
+    if all_ready || began.elapsed() >= CAPTURE_WAIT {
+      o.captures_live_at.set(Some(Instant::now()));
+    }
+  }
+  match o.captures_live_at.get() {
+    Some(t) => (true, t.elapsed() >= capture::HANDOVER),
+    None => (false, false),
+  }
+}
+
+/// Which slots show their capture rather than their thumbnail. A capture
+/// isn't shown where a window above it that's still a thumbnail (its
+/// capture failed, e.g. an elevated window) overlaps it, as happens while
+/// animating: it would be drawn over that window.
+fn captures_showing(o: &Overlay, openness: f32, lift: f32, live: bool) -> Vec<bool> {
+  let mut show = vec![false; o.slots.len()];
+  if !live {
+    return show;
+  }
+  // Thumbnails above, going down from the top.
+  let mut above: Vec<RectF> = Vec::new();
+  for (i, slot) in o.slots.iter().enumerate().rev() {
+    if !matches!(slot.content, Content::Thumbnail(_)) {
+      continue;
+    }
+    let r = slot_rect(o, slot, openness).grown(lift * slot.lift.current());
+    let captured = slot.capture.borrow().as_ref().is_some_and(|c| c.ready());
+    show[i] = captured && !above.iter().any(|a| a.intersects(&r));
+    if !show[i] {
+      above.push(r);
+    }
+  }
+  show
 }
 
 /// Covers the square corners of a slot's thumbnail, shown at `r`.
@@ -1338,7 +1510,7 @@ fn update_caps(o: &Overlay, scene: &Scene, slot: &Slot, r: RectF, opacity: f32) 
   let radius = slot.radius * scale;
   let result = corners::update(
     &scene.gfx,
-    &scene.caps,
+    &scene.top,
     &mut slot.caps.borrow_mut(),
     r.to_rect(),
     radius,
@@ -1352,7 +1524,7 @@ fn update_caps(o: &Overlay, scene: &Scene, slot: &Slot, r: RectF, opacity: f32) 
   }
 }
 
-pub fn show(include_minimized: bool, animate: bool) {
+pub fn show(include_minimized: bool, animate: bool, previews: Previews) {
   // Reopening while closing: reverse from wherever it is.
   if is_visible() {
     let (hwnd, was_handing_off) = with(|o| {
@@ -1371,7 +1543,7 @@ pub fn show(include_minimized: bool, animate: bool) {
     return;
   }
 
-  let (hwnd, caps_hwnd) = with(|o| (o.hwnd, o.caps_hwnd));
+  let (hwnd, top_hwnd) = with(|o| (o.hwnd, o.top_hwnd));
   let windows = enumerate::enumerate(include_minimized);
   let monitor = enumerate::primary_monitor();
   let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -1410,6 +1582,7 @@ pub fn show(include_minimized: bool, animate: bool) {
 
   let ok = with(|o| -> Result<()> {
     o.animate = animate;
+    o.previews = previews;
     o.area = area;
     o.gap = gap;
     o.relayout = Fade::at(1.0);
@@ -1468,6 +1641,7 @@ pub fn show(include_minimized: bool, animate: bool) {
           corners::radius(window.hwnd, window.rect, monitor.work)
         },
         caps: RefCell::default(),
+        capture: RefCell::default(),
       });
     }
     o.slots = slots;
@@ -1510,9 +1684,9 @@ pub fn show(include_minimized: bool, animate: bool) {
       Default::default(),
     );
     let _ = ShowWindow(hwnd, SW_SHOW);
-    // The caps window stays just above its owner, the overlay.
+    // The top window stays just above its owner, the overlay.
     let _ = SetWindowPos(
-      caps_hwnd,
+      top_hwnd,
       None,
       origin.left,
       origin.top,
@@ -1520,10 +1694,145 @@ pub fn show(include_minimized: bool, animate: bool) {
       origin.height(),
       SWP_NOACTIVATE | SWP_NOZORDER,
     );
-    let _ = ShowWindow(caps_hwnd, SW_SHOWNOACTIVATE);
+    let _ = ShowWindow(top_hwnd, SW_SHOWNOACTIVATE);
     focus(hwnd);
     let _ = SetFocus(Some(hwnd));
   }
+  // The overview shows thumbnails straight away; captures take over as each
+  // starts, so starting them doesn't delay it opening.
+  with(start_captures);
+}
+
+/// Starts capturing every thumbnailed window on the worker thread, if
+/// previews are captured.
+fn start_captures(o: &mut Overlay) {
+  if o.previews != Previews::Capture {
+    return;
+  }
+  let Some(capturer) = o.scene.as_ref().and_then(|s| s.capturer.as_ref()) else {
+    return;
+  };
+  let windows: Vec<HWND> = o
+    .slots
+    .iter()
+    .filter(|s| matches!(s.content, Content::Thumbnail(_)))
+    .map(|s| s.window.hwnd)
+    .collect();
+  if windows.is_empty() {
+    return;
+  }
+  o.capture_start = Some((Instant::now(), windows.len()));
+  o.capture_began = Some(Instant::now());
+  o.captures_live_at.set(None);
+  o.capture_rx = Some(capturer.start_all(windows, o.hwnd, WM_CAPTURES_STARTED, WM_CAPTURE_FRAMES));
+}
+
+/// Takes the captures the worker has started so far and puts each over its
+/// window's thumbnail.
+fn on_captures_started() {
+  let stale = with(|o| {
+    let mut stale = Vec::new();
+    let Some(rx) = &o.capture_rx else {
+      return stale;
+    };
+    let received: Vec<_> = rx.try_iter().collect();
+    for (handle, started) in received {
+      let hwnd = HWND(handle as _);
+      let title = o
+        .slots
+        .iter()
+        .find(|s| s.window.hwnd == hwnd)
+        .map(|s| s.window.title.clone());
+      match started {
+        Ok(started) => {
+          if let Err(started) = attach_capture(o, hwnd, started) {
+            stale.push(started);
+          }
+        }
+        // E.g. an elevated window while vista isn't; its thumbnail stays.
+        Err(e) => log!("capturing {:?} failed: {e}", title.unwrap_or_default()),
+      }
+      if let Some((_, remaining)) = &mut o.capture_start {
+        *remaining -= 1;
+      }
+    }
+    if let Some((started, 0)) = o.capture_start {
+      let (count, bytes) = o
+        .slots
+        .iter()
+        .filter_map(|s| s.capture.borrow().as_ref().map(|c| c.bytes()))
+        .fold((0, 0), |(n, b), bytes| (n + 1, b + bytes));
+      log!(
+        "started {count} window captures in {:?}, ~{} MB",
+        started.elapsed(),
+        bytes / (1024 * 1024)
+      );
+      o.capture_start = None;
+    }
+    // Frames may have arrived before the capture was attached.
+    apply(o, o.openness);
+    stale
+  });
+  // Stop captures whose window has gone, now the overlay's state is free.
+  drop(stale);
+}
+
+/// Puts a capture over its window's thumbnail, keeping captures stacked in
+/// the windows' order. Gives it back if the window's slot has gone.
+fn attach_capture(
+  o: &mut Overlay,
+  hwnd: HWND,
+  started: capture::Started,
+) -> std::result::Result<(), capture::Started> {
+  let Some(scene) = &o.scene else {
+    return Err(started);
+  };
+  let Some(index) = o.slots.iter().position(|s| {
+    s.window.hwnd == hwnd
+      && matches!(s.content, Content::Thumbnail(_))
+      && s.capture.borrow().is_none()
+  }) else {
+    return Err(started);
+  };
+  let visual = match scene.gfx.visual() {
+    Ok(visual) => visual,
+    Err(e) => {
+      log!("capture visual failed: {e}");
+      return Err(started);
+    }
+  };
+  // Slots are bottom-most first: go just below the next capture up, or on
+  // top if there's none. (With no reference visual, insertAbove = false
+  // means above all siblings.)
+  let above = o.slots[index + 1..]
+    .iter()
+    .find_map(|s| s.capture.borrow().as_ref().map(|c| c.visual.clone()));
+  unsafe {
+    let _ = match &above {
+      Some(above) => scene.top.AddVisual(&visual, false, above),
+      None => scene.top.AddVisual(&visual, false, None),
+    };
+    let _ = visual.SetOpacity2(0.0);
+  }
+  *o.slots[index].capture.borrow_mut() = Some(capture::Capture::new(started, visual));
+  Ok(())
+}
+
+/// Captures have new frames: redraw them.
+fn on_capture_frames() {
+  capture::frames_handled();
+  with(|o| apply(o, o.openness));
+}
+
+/// Captures have shown long enough over their thumbnails to hide those.
+fn on_handover() {
+  with(|o| {
+    unsafe {
+      let _ = KillTimer(Some(o.hwnd), HANDOVER_TIMER);
+    }
+    o.handover_pending.set(false);
+    apply(o, o.openness);
+  });
 }
 
 fn start_animation(o: &mut Overlay, to: f32) {
@@ -1621,13 +1930,24 @@ fn finish_close() {
     // Still handing off, so the deactivation this causes is ignored.
     focus(target);
   }
-  let (hwnd, caps_hwnd, slots) = with(|o| {
+  let (hwnd, top_hwnd, slots, capture_rx) = with(|o| {
     o.animation = None;
     o.openness = 0.0;
     o.highlight = None;
     o.hovered = None;
     o.handing_off = false;
-    (o.hwnd, o.caps_hwnd, std::mem::take(&mut o.slots))
+    o.capture_start = None;
+    o.capture_began = None;
+    o.captures_live_at.set(None);
+    o.handover_pending.set(false);
+    // Taken out to be dropped (stopping the captures) once the overlay's
+    // state is free; dropping the receiver also stops the worker.
+    (
+      o.hwnd,
+      o.top_hwnd,
+      std::mem::take(&mut o.slots),
+      o.capture_rx.take(),
+    )
   });
   for slot in &slots {
     if let Content::Thumbnail(t) = slot.content {
@@ -1643,14 +1963,17 @@ fn finish_close() {
   }
   unsafe {
     let _ = KillTimer(Some(hwnd), CARET_TIMER);
-    let _ = ShowWindow(caps_hwnd, SW_HIDE);
+    let _ = KillTimer(Some(hwnd), HANDOVER_TIMER);
+    let _ = ShowWindow(top_hwnd, SW_HIDE);
     let _ = ShowWindow(hwnd, SW_HIDE);
   }
+  drop(slots);
+  drop(capture_rx);
   with(|o| {
     if let Some(scene) = &o.scene {
       unsafe {
         let _ = scene.cards.RemoveAllVisuals();
-        let _ = scene.caps.RemoveAllVisuals();
+        let _ = scene.top.RemoveAllVisuals();
         let _ = scene.gfx.dcomp.Commit();
       }
     }
@@ -1711,7 +2034,8 @@ fn replace_card(o: &mut Overlay, index: usize) {
 }
 
 /// Moves a slot's thumbnail to the top of the stack. DWM stacks thumbnails
-/// in registration order, so this re-registers it.
+/// in registration order, so this re-registers it; captures stack in their
+/// layer's order, so they're moved up the same way.
 fn raise(o: &mut Overlay, index: usize) {
   let slot = o.slots.remove(index);
   // Always-on-top windows stay above it, as they will for real. Slots are
@@ -1732,6 +2056,14 @@ fn raise(o: &mut Overlay, index: usize) {
       }
       slot.content =
         register_thumbnail(o.hwnd, &slot.window).map_or(Content::None, Content::Thumbnail);
+    }
+    if let (Some(scene), Some(capture)) = (&o.scene, slot.capture.borrow().as_ref()) {
+      // To the top: with no reference visual, insertAbove = false means
+      // above all siblings.
+      unsafe {
+        let _ = scene.top.RemoveVisual(&capture.visual);
+        let _ = scene.top.AddVisual(&capture.visual, false, None);
+      }
     }
   }
 }
@@ -2165,6 +2497,8 @@ fn on_window_event(hook: HWINEVENTHOOK, event: u32, hwnd: HWND) {
       _ => None,
     }
   });
+  // Stop removed windows' captures now the overlay's state is free.
+  drop(DEFERRED_CAPTURES.take());
   if let Some(dialog) = prompt {
     hand_off(dialog, false);
   }
@@ -2197,7 +2531,13 @@ fn remove_slot(o: &mut Overlay, index: usize) {
     o.hovered = None;
   }
   if let Some(scene) = &o.scene {
-    corners::remove(&scene.caps, &mut slot.caps.borrow_mut());
+    corners::remove(&scene.top, &mut slot.caps.borrow_mut());
+    if let Some(capture) = slot.capture.take() {
+      unsafe {
+        let _ = scene.top.RemoveVisual(&capture.visual);
+      }
+      DEFERRED_CAPTURES.with_borrow_mut(|d| d.push(capture));
+    }
   }
 }
 
@@ -2582,9 +2922,9 @@ fn update_cursor() {
   }
 }
 
-/// The corner caps' window: never hit by the mouse, so clicks and hovers
+/// The top window: never hit by the mouse, so clicks and hovers
 /// reach the overlay below (same thread, so HTTRANSPARENT passes them on).
-extern "system" fn caps_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+extern "system" fn top_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
   match msg {
     WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
     WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -2601,6 +2941,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
     WM_PENDING_EVENTS => {
       on_pending_events();
+      LRESULT(0)
+    }
+    WM_CAPTURES_STARTED => {
+      on_captures_started();
+      LRESULT(0)
+    }
+    WM_CAPTURE_FRAMES => {
+      on_capture_frames();
+      LRESULT(0)
+    }
+    WM_TIMER if wparam.0 == HANDOVER_TIMER => {
+      on_handover();
       LRESULT(0)
     }
     WM_CHAR => {

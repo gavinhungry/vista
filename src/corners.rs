@@ -34,7 +34,7 @@ const RADIUS_SMALL: f32 = 4.0;
 /// How much further out than the window's curve the caps cut, in the
 /// window's own pixels (so scaled with the thumbnail), to keep the window's
 /// border without leaving a sliver of it outside; see `draw`.
-const BORDER_ALLOWANCE: f32 = 0.5;
+pub const BORDER_ALLOWANCE: f32 = 0.5;
 
 /// The corner radius Windows gives `hwnd`, in its own pixels; 0 if its
 /// corners are square.
