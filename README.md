@@ -37,7 +37,7 @@ Usage
 | Down, then arrow keys          | Pick a window with the keyboard  |
 | Tab / Shift+Tab                | Next / previous window           |
 | `/`                            | Back to the search box           |
-| Enter                          | Switch to the picked window      |
+| Enter                          | Pick first window / switch to it |
 | Esc                            | Clear the filter, or close       |
 | Right-click or background      | Close the overview               |
 

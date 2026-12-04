@@ -226,12 +226,14 @@ struct Overlay {
   handing_off: bool,
   /// Window to give the foreground once the overlay has closed.
   pending_focus: Option<HWND>,
-  /// Highlighted window, lifted: picked with the keyboard or hovered. While
-  /// set, the search box doesn't take typing.
+  /// Window selected with the keyboard; `None` means the search box has
+  /// focus. Lifted, like the hovered window.
   highlight: Option<HWND>,
+  /// Window under the mouse, lifted. Doesn't affect keyboard focus.
+  hovered: Option<HWND>,
   /// Whether a WM_MOUSELEAVE has been requested.
   tracking_leave: bool,
-  /// Last cursor position seen, so only real moves change the highlight.
+  /// Last cursor position seen, so only real moves change the hover.
   last_cursor: POINT,
   /// Layout area and gap, kept to re-lay out after a window closes.
   area: Rect,
@@ -298,6 +300,7 @@ pub fn create() -> Result<()> {
       handing_off: false,
       pending_focus: None,
       highlight: None,
+      hovered: None,
       tracking_leave: false,
       last_cursor: POINT::default(),
       area: Rect::default(),
@@ -924,7 +927,8 @@ pub fn show(include_minimized: bool, animate: bool) {
     o.field.clear();
     o.high_surrogate = None;
     o.highlight = None;
-    // Nothing is highlighted until the mouse actually moves.
+    o.hovered = None;
+    // Nothing is hovered until the mouse actually moves.
     unsafe {
       let _ = GetCursorPos(&mut o.last_cursor);
     }
@@ -963,6 +967,7 @@ pub fn show(include_minimized: bool, animate: bool) {
 }
 
 fn start_animation(o: &mut Overlay, to: f32) {
+  set_hover(o, None);
   set_highlight(o, None);
   let distance = (to - o.openness).abs();
   o.animation = Some(Animation {
@@ -1060,6 +1065,7 @@ fn finish_close() {
     o.animation = None;
     o.openness = 0.0;
     o.highlight = None;
+    o.hovered = None;
     o.handing_off = false;
     (o.hwnd, std::mem::take(&mut o.slots))
   });
@@ -1267,13 +1273,17 @@ fn slot_under_cursor(o: &Overlay) -> Option<usize> {
   hit_test(o, pt.x as f32, pt.y as f32)
 }
 
-/// Highlights the slot under the cursor, or clears the highlight when it's
-/// over the backdrop. Only while the overlay is fully open and still.
+/// Tracks the slot under the cursor, which is lifted. Only while the overlay
+/// is fully open and still. Hover is independent of keyboard focus.
 fn hover_from_cursor(o: &mut Overlay) {
   let settled = o.animation.is_none() && o.openness >= 1.0 && !o.handing_off;
   if settled {
     let index = slot_under_cursor(o);
-    set_highlight(o, index);
+    set_hover(o, index);
+    // Once a window is selected, the selection follows the mouse.
+    if o.highlight.is_some() && index.is_some() {
+      set_highlight(o, index);
+    }
   }
 }
 
@@ -1330,8 +1340,8 @@ impl Fade {
   }
 }
 
-/// Lifts the highlighted slot, and shows the search box as focused when
-/// nothing is highlighted.
+/// Selects a slot with the keyboard, outlined, or with `None` gives focus
+/// back to the search box.
 fn set_highlight(o: &mut Overlay, index: Option<usize>) {
   let hwnd = index.map(|i| o.slots[i].window.hwnd);
   if hwnd == o.highlight {
@@ -1339,15 +1349,34 @@ fn set_highlight(o: &mut Overlay, index: Option<usize>) {
   }
   let focus_moved = hwnd.is_none() != o.highlight.is_none();
   o.highlight = hwnd;
-  for (k, slot) in o.slots.iter_mut().enumerate() {
-    let lift = if index == Some(k) { 1.0 } else { 0.0 };
-    slot.lift.retarget(lift, o.animate, HOVER_FADE);
-  }
   if focus_moved {
     draw_search(o);
   }
+  update_lifts(o, focus_moved);
+}
+
+/// Tracks the slot under the mouse, and lifts it.
+fn set_hover(o: &mut Overlay, index: Option<usize>) {
+  let hwnd = index.map(|i| o.slots[i].window.hwnd);
+  if hwnd != o.hovered {
+    o.hovered = hwnd;
+    update_lifts(o, false);
+  }
+}
+
+/// Lifts one slot and lowers the rest: the keyboard selection if there is
+/// one (it follows the mouse while it's over a window anyway), otherwise
+/// the hovered slot.
+fn update_lifts(o: &mut Overlay, force_apply: bool) {
+  let lifted = o.highlight.or(o.hovered);
+  for slot in &mut o.slots {
+    let lifted = Some(slot.window.hwnd) == lifted;
+    slot
+      .lift
+      .retarget(if lifted { 1.0 } else { 0.0 }, o.animate, HOVER_FADE);
+  }
   // Animated changes are picked up by tick(); apply instant ones now.
-  if !o.animate || focus_moved {
+  if !o.animate || force_apply {
     apply(o, o.openness);
   }
 }
@@ -1487,6 +1516,9 @@ fn remove_slot(o: &mut Overlay, index: usize) {
   if o.highlight == Some(slot.window.hwnd) {
     o.highlight = None;
     draw_search(o);
+  }
+  if o.hovered == Some(slot.window.hwnd) {
+    o.hovered = None;
   }
 }
 
@@ -1628,12 +1660,15 @@ fn neighbour(o: &Overlay, from: usize, direction: Direction) -> Option<usize> {
   }
 }
 
-/// Moves the keyboard highlight: from the search box, Down enters the grid;
-/// within it, the arrows move between windows and Up from the top row
-/// returns to the box.
+/// Moves the keyboard selection: from the search box, Down enters the top
+/// row at the window nearest the centre, under the box; within the grid,
+/// between windows, with Up from the top row returning to the box.
 fn move_highlight(o: &mut Overlay, direction: Direction) {
   let next = match highlighted_index(o) {
-    None if direction == Direction::Down => layout_order(o).first().copied(),
+    None if direction == Direction::Down => match entry_point(o) {
+      Some(next) => Some(next),
+      None => return,
+    },
     None => return,
     Some(from) => match neighbour(o, from, direction) {
       Some(next) => Some(next),
@@ -1642,6 +1677,27 @@ fn move_highlight(o: &mut Overlay, direction: Direction) {
     },
   };
   set_highlight(o, next);
+}
+
+/// The window Down from the search box lands on: the top-row window nearest
+/// the centre, under the box. Ties go to the left one.
+fn entry_point(o: &Overlay) -> Option<usize> {
+  let order = layout_order(o);
+  let first = *order.first()?;
+  let centre_y = |i: usize| o.slots[i].to.top + o.slots[i].to.height / 2.0;
+  let centre_x = |i: usize| o.slots[i].to.left + o.slots[i].to.width / 2.0;
+  let middle = (o.area.left + o.area.right) as f32 / 2.0;
+  // Layout order lists the top row first, left to right, and min_by keeps
+  // the first of equals.
+  order
+    .iter()
+    .copied()
+    .take_while(|&i| (centre_y(i) - centre_y(first)).abs() < o.gap as f32 / 2.0)
+    .min_by(|&a, &b| {
+      (centre_x(a) - middle)
+        .abs()
+        .total_cmp(&(centre_x(b) - middle).abs())
+    })
 }
 
 /// Tab and Shift+Tab: the next or previous window in layout order,
@@ -1664,22 +1720,27 @@ fn cycle_highlight(o: &mut Overlay, backwards: bool) {
 }
 
 /// A character typed while open. With the search box focused it edits the
-/// text; with a window highlighted, only `/` does anything, returning focus
-/// to the box.
+/// text. With a window selected, `/` returns focus to the box, and any other
+/// character returns focus and is typed into it.
 fn on_char(unit: u16) {
   with(|o| {
     let closing = o.animation.as_ref().is_some_and(|a| a.to < 0.5);
     if o.handing_off || closing {
       return;
     }
+    // AltGr arrives as Ctrl+Alt and does type characters.
+    let ctrl = key_down(VK_CONTROL) && !key_down(VK_MENU);
     if o.highlight.is_some() {
       if unit == u16::from(b'/') {
         set_highlight(o, None);
+        return;
       }
-      return;
+      // Editing keys like Backspace only apply while the box has focus.
+      if unit < 0x20 || unit == 0x7F || ctrl {
+        return;
+      }
+      set_highlight(o, None);
     }
-    // AltGr arrives as Ctrl+Alt and does type characters.
-    let ctrl = key_down(VK_CONTROL) && !key_down(VK_MENU);
     match unit {
       0x08 => o.field.backspace(false),
       // Ctrl+Backspace.
@@ -1727,7 +1788,15 @@ fn on_key(key: VIRTUAL_KEY) -> bool {
       return Some(KeyAction::Close);
     }
     if key == VK_RETURN {
-      return Some(highlighted_index(o).map_or(KeyAction::None, KeyAction::Activate));
+      // Activates the selected window, or selects the first one.
+      return Some(match highlighted_index(o) {
+        Some(index) => KeyAction::Activate(index),
+        None => {
+          let first = layout_order(o).first().copied();
+          set_highlight(o, first);
+          KeyAction::None
+        }
+      });
     }
     if key == VK_TAB {
       cycle_highlight(o, shift);
@@ -1746,7 +1815,14 @@ fn on_key(key: VIRTUAL_KEY) -> bool {
       }
       return direction.map(|_| KeyAction::None);
     }
-    // The search box has focus.
+    // The search box has focus: Down enters the grid, and Left and Right
+    // move the caret.
+    if let Some(direction) = direction
+      && matches!(direction, Direction::Up | Direction::Down)
+    {
+      move_highlight(o, direction);
+      return Some(KeyAction::None);
+    }
     let motion = match key {
       VK_LEFT if ctrl => Motion::WordLeft,
       VK_LEFT => Motion::Left,
@@ -1754,10 +1830,6 @@ fn on_key(key: VIRTUAL_KEY) -> bool {
       VK_RIGHT => Motion::Right,
       VK_HOME => Motion::Home,
       VK_END => Motion::End,
-      VK_DOWN => {
-        move_highlight(o, Direction::Down);
-        return Some(KeyAction::None);
-      }
       VK_DELETE => {
         o.field.delete(ctrl);
         update_filter(o);
@@ -1832,7 +1904,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     WM_MOUSELEAVE => {
       with(|o| {
         o.tracking_leave = false;
-        set_highlight(o, None);
+        set_hover(o, None);
       });
       LRESULT(0)
     }
