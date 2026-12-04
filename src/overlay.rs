@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
   OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
   SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
   SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-  WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+  WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
   WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
   WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
   WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -109,6 +109,8 @@ const SEARCH_PLACEHOLDER: &str = "Type to filter windows";
 
 /// Timer that blinks the search box's caret.
 const CARET_TIMER: usize = 1;
+/// Posted to handle window events queued while vista was busy.
+const WM_PENDING_EVENTS: u32 = WM_APP + 1;
 
 #[derive(Debug, Clone, Copy)]
 struct RectF {
@@ -303,6 +305,11 @@ struct Overlay {
 
 thread_local! {
   static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
+  /// The overlay window, readable while `OVERLAY` is borrowed.
+  static OVERLAY_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+  /// Window events that arrived while vista was busy; see `win_event`.
+  static PENDING_EVENTS: RefCell<Vec<(HWINEVENTHOOK, u32, HWND)>> =
+    const { RefCell::new(Vec::new()) };
 }
 
 fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> R {
@@ -373,6 +380,7 @@ pub fn create() -> Result<()> {
       Some(instance.into()),
       None,
     )?;
+    OVERLAY_HWND.set(hwnd);
     OVERLAY.set(Some(Overlay {
       hwnd,
       caps_hwnd,
@@ -2100,7 +2108,32 @@ unsafe extern "system" fn win_event(
   _thread: u32,
   _time: u32,
 ) {
-  if id_object == OBJID_WINDOW.0 && id_child == CHILDID_SELF as i32 {
+  if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
+    return;
+  }
+  // Events are delivered whenever this thread processes messages, which
+  // some system calls do while vista is in the middle of handling something
+  // else. Handling one then would re-enter the overlay's state (a panic, so
+  // a crash), so queue it and handle it once vista is done.
+  let busy = OVERLAY.with(|o| o.try_borrow_mut().is_err());
+  if busy {
+    PENDING_EVENTS.with_borrow_mut(|q| q.push((hook, event, hwnd)));
+    unsafe {
+      let _ = PostMessageW(
+        Some(OVERLAY_HWND.get()),
+        WM_PENDING_EVENTS,
+        WPARAM(0),
+        LPARAM(0),
+      );
+    }
+    return;
+  }
+  on_window_event(hook, event, hwnd);
+}
+
+/// Handles window events that arrived while vista was busy.
+fn on_pending_events() {
+  for (hook, event, hwnd) in PENDING_EVENTS.take() {
     on_window_event(hook, event, hwnd);
   }
 }
@@ -2564,6 +2597,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     WM_KEYDOWN if on_key(VIRTUAL_KEY(wparam.0 as u16)) => LRESULT(0),
     WM_TIMER if wparam.0 == CARET_TIMER => {
       on_blink();
+      LRESULT(0)
+    }
+    WM_PENDING_EVENTS => {
+      on_pending_events();
       LRESULT(0)
     }
     WM_CHAR => {
