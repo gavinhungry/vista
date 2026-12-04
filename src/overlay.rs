@@ -330,6 +330,21 @@ struct Scene {
   /// For captured previews; `None` if capture isn't available.
   capturer: Option<capture::Capturer>,
   backdrop: Option<Backdrop>,
+  /// The format for card titles and the DPI it was made for, kept between
+  /// cards and shows.
+  card_format: RefCell<Option<(u32, IDWriteTextFormat)>>,
+}
+
+impl Scene {
+  fn card_format(&self, dpi: u32) -> Result<IDWriteTextFormat> {
+    let mut cached = self.card_format.borrow_mut();
+    if let Some((_, format)) = cached.as_ref().filter(|(made_for, _)| *made_for == dpi) {
+      return Ok(format.clone());
+    }
+    let format = self.gfx.text_format(scale(dpi, 14) as f32)?;
+    *cached = Some((dpi, format.clone()));
+    Ok(format)
+  }
 }
 
 /// The search box: its surface (larger than the pill, for its shadow), and
@@ -349,6 +364,11 @@ struct SearchBox {
   accent: D2D1_COLOR_F,
   /// Colours for the current Windows theme, light or dark.
   colors: SearchColors,
+  /// Formats for the text, the search glyph and the clear button's glyph,
+  /// made once per show rather than each time the box is redrawn.
+  text_format: IDWriteTextFormat,
+  glyph_format: IDWriteTextFormat,
+  clear_format: IDWriteTextFormat,
 }
 
 struct Overlay {
@@ -626,6 +646,7 @@ fn build_scene(hwnd: HWND, ui_hwnd: HWND, top_hwnd: HWND) -> Result<Scene> {
     top,
     capturer,
     backdrop: None,
+    card_format: RefCell::default(),
   })
 }
 
@@ -794,7 +815,7 @@ fn card_surfaces(
   let frame = gfx.surface(size.width as i32, size.height as i32)?;
   gfx.draw(&frame, |dc| draw_card_frame(dc, dpi, size))?;
   let face = gfx.surface(size.width as i32, size.height as i32)?;
-  let text_format = gfx.text_format(scale(dpi, 14) as f32)?;
+  let text_format = scene.card_format(dpi)?;
   gfx.draw(&face, |dc| {
     draw_card_face(gfx, dc, dpi, window, size, &text_format)
   })?;
@@ -830,17 +851,17 @@ struct SearchText {
   line: (f32, f32),
 }
 
-fn search_text(gfx: &Gfx, dpi: u32, h: f32, field: &Field) -> Result<SearchText> {
+fn search_text(gfx: &Gfx, sb: &SearchBox, field: &Field) -> Result<SearchText> {
   unsafe {
-    let format = gfx.text_format_in(SEARCH_FONT_FAMILY, scale(dpi, SEARCH_FONT) as f32)?;
-    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
     let units: Vec<u16> = if field.is_empty() {
       SEARCH_PLACEHOLDER.encode_utf16().collect()
     } else {
       field.units().to_vec()
     };
     // Wide enough that the text is never trimmed; it scrolls instead.
-    let layout = gfx.dwrite.CreateTextLayout(&units, &format, 100_000.0, h)?;
+    let layout = gfx
+      .dwrite
+      .CreateTextLayout(&units, &sb.text_format, 100_000.0, sb.height)?;
     let hit = |pos: usize| -> Result<(f32, DWRITE_HIT_TEST_METRICS)> {
       let (mut x, mut y) = (0.0, 0.0);
       let mut metrics = DWRITE_HIT_TEST_METRICS::default();
@@ -920,7 +941,7 @@ fn search_pos_at(o: &Overlay, x: f32) -> usize {
   }
   let dpi = unsafe { GetDpiForWindow(o.hwnd) };
   let local = x - sb.left - search_text_left(dpi) + sb.scroll.get();
-  let Ok(st) = search_text(&scene.gfx, dpi, sb.height, &o.field) else {
+  let Ok(st) = search_text(&scene.gfx, sb, &o.field) else {
     return o.field.caret();
   };
   let mut trailing = BOOL(0);
@@ -1058,10 +1079,9 @@ fn draw_search_box(
     // Search glyph on the left.
     let pad = d(SEARCH_PADDING);
     let glyph_size = d(SEARCH_FONT);
-    let glyph_format = gfx.text_format_in(w!("Segoe Fluent Icons"), glyph_size)?;
     dc.DrawText(
       &[0xE721],
-      &glyph_format,
+      &sb.glyph_format,
       // Nudged down: the glyph sits high in its font's line box.
       &gfx::rect_f(pad, d(1) + dy, pad + glyph_size, h + d(1) + dy),
       &dim,
@@ -1090,10 +1110,9 @@ fn draw_search_box(
           &hot,
         );
       }
-      let x_format = gfx.text_format_in(w!("Segoe Fluent Icons"), d(10))?;
       dc.DrawText(
         &[0xE711],
-        &x_format,
+        &sb.clear_format,
         &gfx::rect_f(
           button.left,
           button.top,
@@ -1110,7 +1129,7 @@ fn draw_search_box(
     let left = search_text_left(dpi);
     let caret_w = stroke;
     let avail = right - left - caret_w;
-    let st = search_text(gfx, dpi, h, field)?;
+    let st = search_text(gfx, sb, field)?;
     let mut metrics = DWRITE_TEXT_METRICS::default();
     st.layout.GetMetrics(&mut metrics)?;
     let text_w = if field.is_empty() {
@@ -1232,7 +1251,15 @@ fn setup_search(o: &mut Overlay, rect: RectF) -> Result<()> {
     return Ok(());
   };
   let dpi = unsafe { GetDpiForWindow(o.hwnd) };
-  let margin = scale(dpi, SEARCH_SHADOW_MARGIN) as f32;
+  let d = |px: i32| scale(dpi, px) as f32;
+  let text_format = scene
+    .gfx
+    .text_format_in(SEARCH_FONT_FAMILY, d(SEARCH_FONT))?;
+  unsafe { text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)? };
+  let icons = w!("Segoe Fluent Icons");
+  let glyph_format = scene.gfx.text_format_in(icons, d(SEARCH_FONT))?;
+  let clear_format = scene.gfx.text_format_in(icons, d(10))?;
+  let margin = d(SEARCH_SHADOW_MARGIN);
   let size = (
     (rect.width + 2.0 * margin) as i32,
     (rect.height + 2.0 * margin) as i32,
@@ -1259,6 +1286,9 @@ fn setup_search(o: &mut Overlay, rect: RectF) -> Result<()> {
     shadow,
     accent: accent_color(light),
     colors: SearchColors::new(light),
+    text_format,
+    glyph_format,
+    clear_format,
   });
   draw_search(o);
   Ok(())
