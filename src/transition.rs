@@ -32,6 +32,11 @@ pub struct Layer {
 }
 
 impl Layer {
+  #[cfg(test)]
+  pub fn visible(&self) -> bool {
+    self.last.get().is_some_and(|(_, _, alpha)| alpha != 0)
+  }
+
   fn update_source(&mut self, source: Surface) {
     if (self.source.bounds.width(), self.source.bounds.height())
       != (source.bounds.width(), source.bounds.height())

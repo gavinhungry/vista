@@ -70,6 +70,9 @@ use crate::timing::{self, Timing};
 use crate::transition::{self, Stack};
 use crate::wallpaper::{self, Backdrop};
 
+#[cfg(test)]
+mod visual_test;
+
 /// Corner radius of minimized-window cards, at 96 DPI.
 const CARD_RADIUS: i32 = 8;
 /// How long the hover effect takes to fade fully in or out.
