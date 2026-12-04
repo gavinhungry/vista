@@ -89,7 +89,8 @@ Stop vista (`taskkill /IM vista.exe /F`) before rebuilding.
 ```
 ./dev.sh build [cargo args]   stop any running copy, build, then print the exe path
 ./dev.sh start [cargo args]   stop, build, then launch
-./dev.sh stop                 stop any running copy
+./dev.sh start --admin        ...as administrator (UAC prompt)
+./dev.sh stop [--admin]       stop any running copy (--admin: an elevated one)
 ./dev.sh dist                 release builds without logging, to dist/vista-{x64,arm64}.exe
 ./dev.sh check                clippy and tests
 ./dev.sh cargo <args>         any other cargo command

@@ -11,8 +11,11 @@ Usage: ./dev.sh <command> [args]
 
   build [cargo args]  stop any running copy, build, then print the exe path
                       (e.g. --release)
-  start [cargo args]  stop any running copy, build, then launch (unelevated)
-  stop                stop any running copy
+  start [--admin] [cargo args]
+                      stop any running copy, build, then launch; unelevated,
+                      or as administrator with --admin (a UAC prompt)
+  stop [--admin]      stop any running copy; --admin can stop an elevated
+                      one (a UAC prompt)
   dist                release builds without logging, to
                       dist/vista-{x64,arm64}.exe
   check               clippy and tests
@@ -34,13 +37,22 @@ case ":${WSLENV:-}:" in
   *) export WSLENV="${WSLENV:+$WSLENV:}CARGO_TARGET_DIR" ;;
 esac
 
-# Windows won't replace a running exe. An elevated copy can't be stopped from
-# here; stop it from an elevated prompt or Task Manager.
+# Windows won't replace a running exe. An elevated copy can only be stopped
+# as administrator: with --admin that's an elevated taskkill, behind a UAC
+# prompt.
 stop_running() {
   if tasklist.exe /FI 'IMAGENAME eq vista.exe' 2> /dev/null | grep -q vista.exe; then
     if ! taskkill.exe /IM vista.exe /F < /dev/null > /dev/null 2>&1; then
-      echo "vista.exe is running elevated; stop it as administrator first." >&2
-      exit 1
+      if ! $admin; then
+        echo "vista.exe is running elevated; stop it with --admin, or as administrator." >&2
+        exit 1
+      fi
+      if ! powershell.exe -NoProfile -Command \
+        "Start-Process taskkill.exe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '/IM vista.exe /F'" \
+        < /dev/null > /dev/null 2>&1; then
+        echo "Couldn't stop the elevated vista.exe (UAC prompt declined?)." >&2
+        exit 1
+      fi
     fi
     sleep 0.5
   fi
@@ -85,6 +97,17 @@ dist() {
 
 command=${1:-help}
 shift || true
+# --admin, for start and stop, is ours; everything else goes to cargo.
+admin=false
+args=()
+for arg in "$@"; do
+  if [[ $arg == --admin ]]; then
+    admin=true
+  else
+    args+=("$arg")
+  fi
+done
+set -- ${args[@]+"${args[@]}"}
 case $command in
   build)
     stop_running
@@ -94,7 +117,15 @@ case $command in
   start)
     stop_running
     cargo.exe build "$@"
-    powershell.exe -NoProfile -Command "Start-Process -FilePath '$(exe_path "$@")'" < /dev/null > /dev/null 2>&1
+    if $admin; then
+      if ! powershell.exe -NoProfile -Command "Start-Process -FilePath '$(exe_path "$@")' -Verb RunAs" \
+        < /dev/null > /dev/null 2>&1; then
+        echo "Couldn't start vista as administrator (UAC prompt declined?)." >&2
+        exit 1
+      fi
+    else
+      powershell.exe -NoProfile -Command "Start-Process -FilePath '$(exe_path "$@")'" < /dev/null > /dev/null 2>&1
+    fi
     ;;
   stop)
     stop_running
