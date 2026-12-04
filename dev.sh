@@ -100,7 +100,10 @@ dist() {
       cargo.exe build --release --no-default-features --target "${entry#*:}"
     out="dist/vista-${entry%%:*}.exe"
     cp "$(wslpath -u "$dist_dir\\${entry#*:}\\release\\vista.exe")" "$out"
-    if strings -a "$out" | grep -qiF "$user" || strings -a -el "$out" | grep -qiF "$user"; then
+    # grep -c rather than -q: -q exits at the first match, which kills
+    # strings with SIGPIPE, and under pipefail that counts as no match.
+    if strings -a "$out" | grep -ciF "$user" > /dev/null ||
+      strings -a -el "$out" | grep -ciF "$user" > /dev/null; then
       echo "$out contains the Windows username" >&2
       exit 1
     fi
