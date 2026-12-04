@@ -113,6 +113,8 @@ const SEARCH_SHADOW_BLUR: f32 = 6.0;
 const SEARCH_SHADOW_OFFSET: i32 = 2;
 const SEARCH_SHADOW_OPACITY: f32 = 0.35;
 const SEARCH_PLACEHOLDER: &str = "Type to filter windows";
+/// Space between the caret and the placeholder text.
+const PLACEHOLDER_GAP: i32 = 3;
 
 /// Timer that blinks the search box's caret.
 const CARET_TIMER: usize = 1;
@@ -1083,14 +1085,15 @@ fn draw_search_box(
         &selected,
       );
     }
+    let (text_x, brush) = if field.is_empty() {
+      (x + d(PLACEHOLDER_GAP), &placeholder)
+    } else {
+      (x, &text)
+    };
     dc.DrawTextLayout(
-      Vector2 { x, y: 0.0 },
+      Vector2 { x: text_x, y: 0.0 },
       &st.layout,
-      if field.is_empty() {
-        &placeholder
-      } else {
-        &text
-      },
+      brush,
       D2D1_DRAW_TEXT_OPTIONS_NONE,
     );
     if focused && caret_on {
