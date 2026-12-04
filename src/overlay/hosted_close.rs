@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 use super::OVERLAY_HWND;
 use crate::{enumerate, log};
 use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-  GA_ROOT, GetAncestor, GetPropW, IsIconic, IsWindowVisible, KillTimer, RemovePropW,
-  SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-  SWP_NOZORDER, SWP_SHOWWINDOW, SetPropW, SetTimer, SetWindowPos,
+  GA_ROOT, GUITHREADINFO, GetAncestor, GetGUIThreadInfo, GetPropW, GetWindowThreadProcessId,
+  IsIconic, IsWindowVisible, KillTimer, RemovePropW, SET_WINDOW_POS_FLAGS, SWP_ASYNCWINDOWPOS,
+  SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetPropW,
+  SetTimer, SetWindowPos,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -90,10 +92,6 @@ pub(super) fn undo(hwnd: HWND) {
 // Frameworks can omit GW_OWNER when showing a modal for a hidden owner.
 // A process match alone is insufficient (ApplicationFrameHost is shared).
 pub(super) fn is_modal_for(owner: HWND, dialog: HWND) -> bool {
-  use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-  use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
-  };
   unsafe {
     if owner == dialog
       || IsWindowEnabled(owner).as_bool()

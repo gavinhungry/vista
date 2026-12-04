@@ -19,7 +19,8 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{
-  ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+  CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
+  LRESULT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -212,7 +213,7 @@ fn is_elevated() -> bool {
       size_of::<TOKEN_ELEVATION>() as u32,
       &mut len,
     );
-    let _ = windows::Win32::Foundation::CloseHandle(token);
+    let _ = CloseHandle(token);
     ok.is_ok() && elevation.TokenIsElevated != 0
   }
 }

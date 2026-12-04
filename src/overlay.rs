@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
   D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP,
 };
@@ -44,17 +44,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
   EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
   EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW,
   EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EndDeferWindowPos, GA_ROOT, GA_ROOTOWNER,
-  GetAncestor, GetCaretBlinkTime, GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowRect,
-  HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible,
-  KillTimer, LoadCursorW, MA_NOACTIVATE, MA_NOACTIVATEANDEAT, OBJID_WINDOW, PostMessageW,
-  RegisterClassW, SET_WINDOW_POS_FLAGS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+  GWL_EXSTYLE, GetAncestor, GetCaretBlinkTime, GetClientRect, GetCursorPos, GetForegroundWindow,
+  GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_NOTOPMOST,
+  HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW,
+  MA_NOACTIVATE, MA_NOACTIVATEANDEAT, OBJID_WINDOW, PostMessageW, RegisterClassW,
+  SET_WINDOW_POS_FLAGS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
   SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-  SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-  ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
-  WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-  WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-  WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-  WS_POPUP,
+  SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetPropW, SetTimer,
+  SetWindowPos, ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+  WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+  WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+  WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+  WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
@@ -487,11 +488,7 @@ pub fn create() -> Result<()> {
     // Otherwise Explorer treats the overview as a fullscreen app: automatic
     // Do Not Disturb and fullscreen styling can change the clock/bell layout.
     for layer in [hwnd, ui_hwnd, top_hwnd] {
-      windows::Win32::UI::WindowsAndMessaging::SetPropW(
-        layer,
-        w!("NonRudeHWND"),
-        Some(windows::Win32::Foundation::HANDLE(1 as _)),
-      )?;
+      SetPropW(layer, w!("NonRudeHWND"), Some(HANDLE(1 as _)))?;
     }
     OVERLAY.set(Some(Overlay {
       hwnd,
@@ -2424,9 +2421,6 @@ fn refresh_stack() {
       // Model activation before transferring foreground. A fresh EnumWindows
       // still describes the covered window at its OLD rank. Preserve order
       // within its owned-popup group and respect the always-on-top band.
-      use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TOPMOST,
-      };
       sources.sort_by_cached_key(|s| unsafe {
         let topmost = GetWindowLongPtrW(s.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
         (
@@ -2476,9 +2470,6 @@ fn position_only() -> SET_WINDOW_POS_FLAGS {
 /// of the desktop lands. Changing the owner's topmost band includes its
 /// owned windows. Never move the incoming HWND or give Vista focus here.
 fn dismiss_for_focus_loss() {
-  use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, HWND_NOTOPMOST,
-  };
   if !is_visible() {
     return;
   }

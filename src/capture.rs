@@ -2,7 +2,7 @@
 //! vista with a high-quality filter. Sharper than DWM thumbnails, which
 //! Windows scales with a fast, soft filter, and the frames carry the
 //! window's rounded corners, so no corner caps are needed. DWM thumbnails
-//! stay as the fallback; see PLAN.md.
+//! stay as the fallback.
 //!
 //! Captures are started on a worker thread (about 9ms each, which would
 //! otherwise delay the overview opening) and handed to the UI thread with a

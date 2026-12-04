@@ -4,9 +4,9 @@
 
 use crate::enumerate::Rect;
 
-/// Lays out windows, given their current screen rects, inside `area`, keeping at least `gap` pixels between
-/// slots. Returns one slot per window, in the same order. Windows
-/// are never scaled above 1.0.
+/// Lays out windows, given their current screen rects, inside `area`,
+/// keeping at least `gap` pixels between slots. Returns one slot per
+/// window, in the same order. Windows are never scaled above 1.0.
 pub fn layout(items: &[Rect], area: Rect, gap: i32) -> Vec<Rect> {
   if items.is_empty() || area.width() <= 0 || area.height() <= 0 {
     return Vec::new();
