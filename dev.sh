@@ -79,7 +79,7 @@ dist_dir="$CARGO_TARGET_DIR-dist"
 dist_targets=(x64:x86_64-pc-windows-msvc arm64:aarch64-pc-windows-msvc)
 
 dist() {
-  local installed entry
+  local installed entry profile user out
   installed=$(rustup.exe target list --installed | tr -d '\r')
   for entry in "${dist_targets[@]}"; do
     if ! grep -qx "${entry#*:}" <<< "$installed"; then
@@ -87,11 +87,24 @@ dist() {
       exit 1
     fi
   done
+  profile=$(cd /mnt/c && cmd.exe /c 'echo %USERPROFILE%' 2> /dev/null | tr -d '\r')
+  user=$(cd /mnt/c && cmd.exe /c 'echo %USERNAME%' 2> /dev/null | tr -d '\r')
   mkdir -p dist
   for entry in "${dist_targets[@]}"; do
-    CARGO_TARGET_DIR="$dist_dir" cargo.exe build --release --no-default-features --target "${entry#*:}"
-    cp "$(wslpath -u "$dist_dir\\${entry#*:}\\release\\vista.exe")" "dist/vista-${entry%%:*}.exe"
-    echo "dist/vista-${entry%%:*}.exe"
+    # Strip the user profile from dependency source paths (kept for panic
+    # messages), and have the linker derive its timestamp from the content,
+    # so builds are reproducible and don't contain the Windows username.
+    CARGO_TARGET_DIR="$dist_dir" \
+      RUSTFLAGS="--remap-path-prefix=$profile\\.cargo\\registry\\src=/cargo/registry/src -C link-arg=/Brepro" \
+      WSLENV="$WSLENV:RUSTFLAGS" \
+      cargo.exe build --release --no-default-features --target "${entry#*:}"
+    out="dist/vista-${entry%%:*}.exe"
+    cp "$(wslpath -u "$dist_dir\\${entry#*:}\\release\\vista.exe")" "$out"
+    if strings -a "$out" | grep -qiF "$user" || strings -a -el "$out" | grep -qiF "$user"; then
+      echo "$out contains the Windows username" >&2
+      exit 1
+    fi
+    echo "$out"
   done
 }
 
