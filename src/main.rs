@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod corners;
 mod enumerate;
 mod gfx;
 mod hotkey;

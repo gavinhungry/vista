@@ -36,16 +36,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
   CHILDID_SELF, CreateWindowExW, DefWindowProcW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
   EVENT_OBJECT_SHOW, GA_ROOTOWNER, GetAncestor, GetCursorPos, GetSystemMetrics, GetWindowRect,
-  GetWindowThreadProcessId, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible,
-  LoadCursorW, OBJID_WINDOW, PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-  SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SetCursor,
+  GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+  IsWindowVisible, LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW, RegisterClassW,
+  SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
+  SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
   SetForegroundWindow, SetWindowPos, ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE,
-  WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
-  WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+  WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+  WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+  WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result, w};
 use windows_numerics::{Matrix4x4, Vector2};
 
+use crate::corners;
 use crate::enumerate::{self, Rect, WindowInfo};
 use crate::gfx::{self, Gfx};
 use crate::icon;
@@ -170,6 +173,10 @@ struct Slot {
   visible: bool,
   /// Opacity from the filter, 0..1.
   shown: Fade,
+  /// The window's corner radius in its own pixels, and the caps covering a
+  /// thumbnail's square corners; see corners.rs.
+  radius: f32,
+  caps: RefCell<Vec<corners::Cap>>,
 }
 
 struct Animation {
@@ -201,6 +208,9 @@ struct Scene {
   blurred: IDCompositionVisual3,
   cards: IDCompositionVisual3,
   search: IDCompositionVisual3,
+  /// Root of the corner caps, in the window above the overlay.
+  _caps_target: IDCompositionTarget,
+  caps: IDCompositionVisual3,
   backdrop: Option<Backdrop>,
 }
 
@@ -244,6 +254,10 @@ struct Overlay {
   field: Field,
   high_surrogate: Option<u16>,
   search: Option<SearchBox>,
+  /// Window above the overlay for the thumbnails' corner caps.
+  caps_hwnd: HWND,
+  /// Where the backdrop is drawn, in client coordinates.
+  backdrop_offset: (f32, f32),
 }
 
 thread_local! {
@@ -290,8 +304,36 @@ pub fn create() -> Result<()> {
       Some(instance.into()),
       None,
     )?;
+    // Covers the thumbnails' corners; see corners.rs. Owned by the overlay
+    // so it stays just above it, and transparent to the mouse.
+    let caps_class = w!("vista.corners");
+    let wc = WNDCLASSW {
+      lpfnWndProc: Some(caps_wndproc),
+      hInstance: instance.into(),
+      lpszClassName: caps_class,
+      ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 {
+      return Err(windows::core::Error::from_thread());
+    }
+    let caps_hwnd = CreateWindowExW(
+      WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      caps_class,
+      w!("Vista corners"),
+      WS_POPUP,
+      0,
+      0,
+      0,
+      0,
+      Some(hwnd),
+      None,
+      Some(instance.into()),
+      None,
+    )?;
     OVERLAY.set(Some(Overlay {
       hwnd,
+      caps_hwnd,
+      backdrop_offset: (0.0, 0.0),
       scene: None,
       slots: Vec::new(),
       openness: 0.0,
@@ -314,7 +356,7 @@ pub fn create() -> Result<()> {
   Ok(())
 }
 
-fn build_scene(hwnd: HWND) -> Result<Scene> {
+fn build_scene(hwnd: HWND, caps_hwnd: HWND) -> Result<Scene> {
   let gfx = Gfx::new()?;
   let target = gfx.target(hwnd)?;
   let root = gfx.visual()?;
@@ -322,12 +364,15 @@ fn build_scene(hwnd: HWND) -> Result<Scene> {
   let blurred = gfx.visual()?;
   let cards = gfx.visual()?;
   let search = gfx.visual()?;
+  let caps_target = gfx.target(caps_hwnd)?;
+  let caps = gfx.visual()?;
   unsafe {
     root.AddVisual(&sharp, true, None)?;
     root.AddVisual(&blurred, true, &sharp)?;
     root.AddVisual(&cards, true, &blurred)?;
     root.AddVisual(&search, true, &cards)?;
     target.SetRoot(&root)?;
+    caps_target.SetRoot(&caps)?;
   }
   Ok(Scene {
     gfx,
@@ -336,6 +381,8 @@ fn build_scene(hwnd: HWND) -> Result<Scene> {
     blurred,
     cards,
     search,
+    _caps_target: caps_target,
+    caps,
     backdrop: None,
   })
 }
@@ -348,7 +395,7 @@ fn ensure_scene(o: &mut Overlay) -> Result<&mut Scene> {
     o.scene = None;
   }
   if o.scene.is_none() {
-    o.scene = Some(build_scene(o.hwnd)?);
+    o.scene = Some(build_scene(o.hwnd, o.caps_hwnd)?);
   }
   Ok(o.scene.as_mut().unwrap())
 }
@@ -786,6 +833,7 @@ fn apply(o: &Overlay, openness: f32) {
             ..Default::default()
           };
           let _ = DwmUpdateThumbnailProperties(*thumb, &props);
+          update_caps(o, scene, slot, r, openness * shown);
         }
         Content::Card(card) => {
           // The background grows on hover; the icon and title don't, so they
@@ -813,6 +861,30 @@ fn apply(o: &Overlay, openness: f32) {
   }
 }
 
+/// Covers the square corners of a slot's thumbnail, shown at `r`.
+fn update_caps(o: &Overlay, scene: &Scene, slot: &Slot, r: RectF, opacity: f32) {
+  let Some(backdrop) = &scene.backdrop else {
+    return;
+  };
+  // The thumbnail scales the window, and its corner radius, by this much.
+  let scale = r.width / slot.window.rect.width().max(1) as f32;
+  let radius = slot.radius * scale;
+  let result = corners::update(
+    &scene.gfx,
+    &scene.caps,
+    &mut slot.caps.borrow_mut(),
+    r.to_rect(),
+    radius,
+    scale,
+    &backdrop.blurred_bitmap,
+    o.backdrop_offset,
+    opacity,
+  );
+  if let Err(e) = result {
+    log!("corner caps for {:?} failed: {e}", slot.window.title);
+  }
+}
+
 pub fn show(include_minimized: bool, animate: bool) {
   // Reopening while closing: reverse from wherever it is.
   if is_visible() {
@@ -832,7 +904,7 @@ pub fn show(include_minimized: bool, animate: bool) {
     return;
   }
 
-  let hwnd = with(|o| o.hwnd);
+  let (hwnd, caps_hwnd) = with(|o| (o.hwnd, o.caps_hwnd));
   let windows = enumerate::enumerate(include_minimized);
   let monitor = enumerate::primary_monitor();
   let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -881,6 +953,8 @@ pub fn show(include_minimized: bool, animate: bool) {
     // The backdrop covers the whole monitor; shift it so it lines up with
     // the real wallpaper.
     let backdrop_offset = to_client(mon);
+    o.backdrop_offset = (backdrop_offset.left as f32, backdrop_offset.top as f32);
+    let scene = o.scene.as_ref().unwrap();
     for visual in [&scene.sharp, &scene.blurred] {
       unsafe {
         visual.SetOffsetX2(backdrop_offset.left as f32)?;
@@ -921,6 +995,12 @@ pub fn show(include_minimized: bool, animate: bool) {
         watch: None,
         visible: true,
         shown: Fade::at(1.0),
+        radius: if window.minimized {
+          0.0
+        } else {
+          corners::radius(window.hwnd, window.rect, monitor.work)
+        },
+        caps: RefCell::default(),
       });
     }
     o.slots = slots;
@@ -961,6 +1041,17 @@ pub fn show(include_minimized: bool, animate: bool) {
       Default::default(),
     );
     let _ = ShowWindow(hwnd, SW_SHOW);
+    // The caps window stays just above its owner, the overlay.
+    let _ = SetWindowPos(
+      caps_hwnd,
+      None,
+      origin.left,
+      origin.top,
+      origin.width(),
+      origin.height(),
+      SWP_NOACTIVATE | SWP_NOZORDER,
+    );
+    let _ = ShowWindow(caps_hwnd, SW_SHOWNOACTIVATE);
     focus(hwnd);
     let _ = SetFocus(Some(hwnd));
   }
@@ -1061,13 +1152,13 @@ fn finish_close() {
     // Still handing off, so the deactivation this causes is ignored.
     focus(target);
   }
-  let (hwnd, slots) = with(|o| {
+  let (hwnd, caps_hwnd, slots) = with(|o| {
     o.animation = None;
     o.openness = 0.0;
     o.highlight = None;
     o.hovered = None;
     o.handing_off = false;
-    (o.hwnd, std::mem::take(&mut o.slots))
+    (o.hwnd, o.caps_hwnd, std::mem::take(&mut o.slots))
   });
   for slot in &slots {
     if let Content::Thumbnail(t) = slot.content {
@@ -1082,12 +1173,14 @@ fn finish_close() {
     }
   }
   unsafe {
+    let _ = ShowWindow(caps_hwnd, SW_HIDE);
     let _ = ShowWindow(hwnd, SW_HIDE);
   }
   with(|o| {
     if let Some(scene) = &o.scene {
       unsafe {
         let _ = scene.cards.RemoveAllVisuals();
+        let _ = scene.caps.RemoveAllVisuals();
         let _ = scene.gfx.dcomp.Commit();
       }
     }
@@ -1128,9 +1221,11 @@ fn replace_card(o: &mut Overlay, index: usize) {
     return;
   };
   let from = to_client(o, rect);
+  let work = enumerate::primary_monitor().work;
   let slot = &mut o.slots[index];
   slot.window.rect = rect;
   slot.window.minimized = false;
+  slot.radius = corners::radius(hwnd, rect, work);
   let Some(thumb) = register_thumbnail(o.hwnd, &slot.window) else {
     return;
   };
@@ -1520,6 +1615,9 @@ fn remove_slot(o: &mut Overlay, index: usize) {
   if o.hovered == Some(slot.window.hwnd) {
     o.hovered = None;
   }
+  if let Some(scene) = &o.scene {
+    corners::remove(&scene.caps, &mut slot.caps.borrow_mut());
+  }
 }
 
 /// Redraws cards whose layout size changed. Cards are drawn at their slot
@@ -1883,6 +1981,16 @@ fn update_cursor() {
     if let Ok(cursor) = LoadCursorW(None, if over_slot { IDC_HAND } else { IDC_ARROW }) {
       SetCursor(Some(cursor));
     }
+  }
+}
+
+/// The corner caps' window: never hit by the mouse, so clicks and hovers
+/// reach the overlay below (same thread, so HTTRANSPARENT passes them on).
+extern "system" fn caps_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+  match msg {
+    WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+    WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+    _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
   }
 }
 

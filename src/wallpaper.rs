@@ -52,6 +52,8 @@ pub struct Backdrop {
   pub source: Source,
   pub sharp: IDCompositionSurface,
   pub blurred: IDCompositionSurface,
+  /// The blurred backdrop as a bitmap, for drawing pieces of it elsewhere.
+  pub blurred_bitmap: ID2D1Bitmap1,
 }
 
 /// Describes the wallpaper currently shown on `monitor`.
@@ -254,8 +256,12 @@ pub fn render(gfx: &Gfx, source: Source) -> Result<Backdrop> {
     Ok(())
   })?;
 
-  let blurred = gfx.surface(mw, mh)?;
-  gfx.draw(&blurred, |dc| unsafe {
+  let blurred_bitmap = gfx.target_bitmap(mw, mh)?;
+  unsafe {
+    let dc = &gfx.dc;
+    dc.SetTarget(&blurred_bitmap);
+    dc.BeginDraw();
+    dc.Clear(None);
     let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
     blur.SetInput(0, &composed, true);
     let sigma = BLUR * source.dpi as f32 / 96.0;
@@ -283,6 +289,20 @@ pub fn render(gfx: &Gfx, source: Source) -> Result<Backdrop> {
     );
     let dim = dc.CreateSolidColorBrush(&gfx::color(0, 0, 0, DIM), None)?;
     dc.FillRectangle(&gfx::rect_f(0.0, 0.0, mw as f32, mh as f32), &dim);
+    dc.EndDraw(None, None)?;
+    dc.SetTarget(None);
+  }
+
+  let blurred = gfx.surface(mw, mh)?;
+  gfx.draw(&blurred, |dc| unsafe {
+    dc.DrawBitmap(
+      &blurred_bitmap,
+      None,
+      1.0,
+      D2D1_INTERPOLATION_MODE_LINEAR,
+      None,
+      None,
+    );
     Ok(())
   })?;
 
@@ -290,5 +310,6 @@ pub fn render(gfx: &Gfx, source: Source) -> Result<Backdrop> {
     source,
     sharp,
     blurred,
+    blurred_bitmap,
   })
 }
