@@ -714,6 +714,12 @@ pub fn is_open() -> bool {
   is_visible() && with(|o| o.animation.as_ref().is_none_or(|a| a.to > 0.5))
 }
 
+/// Whether the overview is on its way out, closing or handing off to a
+/// window, and so no longer takes input.
+fn leaving(o: &Overlay) -> bool {
+  o.handing_off || o.animation.as_ref().is_some_and(|a| a.to < 0.5)
+}
+
 pub fn is_animating() -> bool {
   with(|o| {
     o.animation.is_some()
@@ -1920,8 +1926,7 @@ fn on_new_windows() {
         );
       }
     }
-    let closing = o.animation.as_ref().is_some_and(|a| a.to < 0.5);
-    if closing || o.handing_off {
+    if leaving(o) {
       return None;
     }
     for (hwnd, _) in due {
@@ -2900,7 +2905,7 @@ fn mouse_point(lparam: LPARAM) -> (f32, f32) {
 fn on_button_down(lparam: LPARAM) -> bool {
   let (x, y) = mouse_point(lparam);
   let started = with(|o| {
-    if o.handing_off || search_hit(o, x, y) != SearchHit::Box {
+    if leaving(o) || search_hit(o, x, y) != SearchHit::Box {
       return false;
     }
     let pos = search_pos_at(o, x);
@@ -2935,7 +2940,7 @@ fn end_drag() -> bool {
 fn on_double_click(lparam: LPARAM) {
   let (x, y) = mouse_point(lparam);
   with(|o| {
-    if o.handing_off || search_hit(o, x, y) != SearchHit::Box {
+    if leaving(o) || search_hit(o, x, y) != SearchHit::Box {
       return;
     }
     let pos = search_pos_at(o, x);
@@ -2948,9 +2953,10 @@ fn on_double_click(lparam: LPARAM) {
 
 fn on_click(lparam: LPARAM) {
   let (x, y) = mouse_point(lparam);
-  let (handing_off, search, hit) =
-    with(|o| (o.handing_off, search_hit(o, x, y), hit_test(o, x, y)));
-  if handing_off {
+  let (leaving, search, hit) = with(|o| (leaving(o), search_hit(o, x, y), hit_test(o, x, y)));
+  // A click while closing would otherwise land on whichever window is
+  // passing under it on the way back, or restart the close.
+  if leaving {
     return;
   }
   // The search box: the clear button clears it; anywhere else focuses it.
@@ -3528,8 +3534,7 @@ fn cycle_highlight(o: &mut Overlay, backwards: bool) {
 /// character returns focus and is typed into it.
 fn on_char(unit: u16) {
   with(|o| {
-    let closing = o.animation.as_ref().is_some_and(|a| a.to < 0.5);
-    if o.handing_off || closing {
+    if leaving(o) {
       return;
     }
     reset_blink(o);
@@ -3579,8 +3584,7 @@ fn on_key(key: VIRTUAL_KEY) -> bool {
   let ctrl = key_down(VK_CONTROL);
   let shift = key_down(VK_SHIFT);
   let action = with(|o| {
-    let closing = o.animation.as_ref().is_some_and(|a| a.to < 0.5);
-    if o.handing_off || closing {
+    if leaving(o) {
       return Some(KeyAction::None);
     }
     reset_blink(o);
@@ -3687,7 +3691,7 @@ fn on_middle_click(lparam: LPARAM) {
 /// over the rest of the box, pointing hand over a window or card.
 fn update_cursor() {
   let cursor = with(|o| {
-    if o.handing_off {
+    if leaving(o) {
       return IDC_ARROW;
     }
     match o.search_hover {
@@ -3797,7 +3801,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
       LRESULT(0)
     }
     WM_RBUTTONUP => {
-      if !with(|o| o.handing_off) {
+      if !with(|o| leaving(o)) {
         close();
       }
       LRESULT(0)

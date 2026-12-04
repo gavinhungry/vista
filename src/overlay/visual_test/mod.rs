@@ -437,6 +437,27 @@ fn overview() {
     "desktop position exposed after middle click: {changed:x?}"
   );
   finish_close();
+
+  // Clicks are ignored while closing: one on a window on its way back must
+  // not activate it, and one on the background must not restart the close.
+  show(&config(mode));
+  settle();
+  close();
+  tick();
+  present();
+  on_click(slot_center(app));
+  assert!(
+    with(|o| !o.handing_off && o.pending_focus.is_none()),
+    "a click while closing activated a window"
+  );
+  on_click(LPARAM(0));
+  assert_eq!(
+    with(|o| o.animation.as_ref().map(|a| a.from)),
+    Some(1.0),
+    "a click while closing restarted the close"
+  );
+  settle();
+  assert!(!is_visible());
   taskbar_and_deactivation(mode, HWND(number("VISTA_PROBE_INCOMING") as _));
 }
 
