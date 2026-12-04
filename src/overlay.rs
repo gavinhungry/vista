@@ -61,7 +61,7 @@ const CARD_RADIUS: i32 = 8;
 const HOVER_FADE: Duration = Duration::from_millis(150);
 /// How far the hovered window grows at each end of its longer side, at 96
 /// DPI.
-const HOVER_LIFT: i32 = 8;
+const HOVER_LIFT: i32 = 12;
 
 /// How long the remaining windows take to settle after one closes.
 const RELAYOUT: Duration = Duration::from_millis(200);
