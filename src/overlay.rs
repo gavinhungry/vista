@@ -6,10 +6,17 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+  D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP,
+};
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 use windows::Win32::Graphics::Direct2D::{
-  D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
-  ID2D1DeviceContext,
+  CLSID_D2D1Shadow, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BUFFER_PRECISION_8BPC_UNORM_SRGB,
+  D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT, D2D1_COLOR_SPACE_SRGB, D2D1_DRAW_TEXT_OPTIONS_NONE,
+  D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+  D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_PROPERTY_TYPE_FLOAT,
+  D2D1_PROPERTY_TYPE_VECTOR4, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
+  ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::DirectComposition::{
   IDCompositionSurface, IDCompositionTarget, IDCompositionVisual3,
@@ -25,6 +32,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -37,16 +45,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
   CHILDID_SELF, CreateWindowExW, DefWindowProcW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
   EVENT_OBJECT_SHOW, GA_ROOTOWNER, GetAncestor, GetCaretBlinkTime, GetCursorPos, GetSystemMetrics,
   GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-  IDC_HAND, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW, PostMessageW,
-  RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-  SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
-  SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
-  WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-  WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-  WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+  IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, OBJID_WINDOW,
+  PostMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+  SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
+  SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE,
+  WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+  WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+  WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{Result, w};
-use windows_numerics::{Matrix4x4, Vector2};
+use windows::core::{PCWSTR, Result, w};
+use windows_numerics::{Matrix3x2, Matrix4x4, Vector2};
 
 use crate::corners;
 use crate::enumerate::{self, Rect, WindowInfo};
@@ -84,6 +92,16 @@ const SEARCH_HEIGHT: i32 = 40;
 const SEARCH_PADDING: i32 = 14;
 const SEARCH_FONT: i32 = 14;
 const SEARCH_MARGIN: i32 = 24;
+/// The search box's text font: Windows 11's UI font.
+const SEARCH_FONT_FAMILY: PCWSTR = w!("Segoe UI Variable Text");
+/// Size of the search box's clear button, at 96 DPI.
+const CLEAR_BUTTON: i32 = 28;
+/// The search box's shadow: room for it around the box, its blur, how far
+/// down it sits, and its strength, at 96 DPI.
+const SEARCH_SHADOW_MARGIN: i32 = 20;
+const SEARCH_SHADOW_BLUR: f32 = 6.0;
+const SEARCH_SHADOW_OFFSET: i32 = 2;
+const SEARCH_SHADOW_OPACITY: f32 = 0.35;
 const SEARCH_PLACEHOLDER: &str = "Type to filter windows";
 
 /// Timer that blinks the search box's caret.
@@ -217,13 +235,21 @@ struct Scene {
   backdrop: Option<Backdrop>,
 }
 
-/// The search box's surface, sized for the current monitor and DPI.
+/// The search box: its surface (larger than the pill, for its shadow), and
+/// the pill's place and size in client coordinates.
 struct SearchBox {
   surface: IDCompositionSurface,
+  left: f32,
+  top: f32,
   width: f32,
   height: f32,
+  /// Room around the pill for its shadow.
+  margin: f32,
   /// How far the text is scrolled left to keep the caret in view.
   scroll: Cell<f32>,
+  shadow: Option<ID2D1Bitmap1>,
+  /// Colour of the focus underline.
+  accent: D2D1_COLOR_F,
 }
 
 struct Overlay {
@@ -263,6 +289,8 @@ struct Overlay {
   backdrop_offset: (f32, f32),
   /// Whether the blinking caret is currently shown.
   caret_on: bool,
+  /// Which part of the search box the mouse is over.
+  search_hover: SearchHit,
 }
 
 thread_local! {
@@ -340,6 +368,7 @@ pub fn create() -> Result<()> {
       caps_hwnd,
       backdrop_offset: (0.0, 0.0),
       caret_on: true,
+      search_hover: SearchHit::Outside,
       scene: None,
       slots: Vec::new(),
       openness: 0.0,
@@ -634,7 +663,7 @@ struct SearchText {
 
 fn search_text(gfx: &Gfx, dpi: u32, h: f32, field: &Field) -> Result<SearchText> {
   unsafe {
-    let format = gfx.text_format(scale(dpi, SEARCH_FONT) as f32)?;
+    let format = gfx.text_format_in(SEARCH_FONT_FAMILY, scale(dpi, SEARCH_FONT) as f32)?;
     format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
     let units: Vec<u16> = if field.is_empty() {
       SEARCH_PLACEHOLDER.encode_utf16().collect()
@@ -663,30 +692,115 @@ fn search_text(gfx: &Gfx, dpi: u32, h: f32, field: &Field) -> Result<SearchText>
   }
 }
 
+/// Which part of the search box the mouse is over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchHit {
+  Outside,
+  Box,
+  Clear,
+}
+
+/// The clear button's rect, in pill coordinates.
+fn clear_button(dpi: u32, w: f32, h: f32) -> RectF {
+  let size = scale(dpi, CLEAR_BUTTON) as f32;
+  RectF {
+    left: w - scale(dpi, 8) as f32 - size,
+    top: (h - size) / 2.0,
+    width: size,
+    height: size,
+  }
+}
+
+/// Which part of the search box is at a point in client coordinates.
+fn search_hit(o: &Overlay, x: f32, y: f32) -> SearchHit {
+  let Some(sb) = &o.search else {
+    return SearchHit::Outside;
+  };
+  let (px, py) = (x - sb.left, y - sb.top);
+  if px < 0.0 || py < 0.0 || px >= sb.width || py >= sb.height {
+    return SearchHit::Outside;
+  }
+  let dpi = unsafe { GetDpiForWindow(o.hwnd) };
+  let b = clear_button(dpi, sb.width, sb.height);
+  let on_clear = px >= b.left && px < b.left + b.width && py >= b.top && py < b.top + b.height;
+  if on_clear && !o.field.is_empty() {
+    SearchHit::Clear
+  } else {
+    SearchHit::Box
+  }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_search_box(
   gfx: &Gfx,
   dc: &ID2D1DeviceContext,
   dpi: u32,
-  w: f32,
-  h: f32,
+  sb: &SearchBox,
   field: &Field,
   focused: bool,
   caret_on: bool,
-  scroll: &Cell<f32>,
+  hover: SearchHit,
 ) -> Result<()> {
+  let (w, h) = (sb.width, sb.height);
   let d = |px: i32| scale(dpi, px) as f32;
   unsafe {
     dc.Clear(None);
+    // The shadow surrounds the pill, so the surface is larger by a margin
+    // on every side; everything else is drawn relative to the pill.
+    if let Some(shadow) = &sb.shadow {
+      dc.DrawBitmap(
+        shadow,
+        None,
+        1.0,
+        D2D1_INTERPOLATION_MODE_LINEAR,
+        None,
+        None,
+      );
+    }
+    let mut base = Matrix3x2::default();
+    dc.GetTransform(&mut base);
+    dc.SetTransform(&(Matrix3x2::translation(sb.margin, sb.margin) * base));
+
     // Dark and translucent over the blurred backdrop, like Windows' dark
-    // mode acrylic.
-    let fill = dc.CreateSolidColorBrush(&gfx::color(28, 28, 32, 0.6), None)?;
-    let border = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.10), None)?;
+    // mode acrylic; a little lighter when hovered.
+    let fill = if hover == SearchHit::Outside {
+      gfx::color(28, 28, 32, 0.6)
+    } else {
+      gfx::color(44, 44, 50, 0.6)
+    };
+    let fill = dc.CreateSolidColorBrush(&fill, None)?;
     let text = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.95), None)?;
     let caret = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.75), None)?;
     let dim = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.6), None)?;
     let placeholder = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.35), None)?;
     let selected = dc.CreateSolidColorBrush(&gfx::color(0, 120, 212, 0.7), None)?;
+    // Fluent's elevation border: lighter along the top than the bottom.
+    let stops = [
+      D2D1_GRADIENT_STOP {
+        position: 0.0,
+        color: gfx::color(255, 255, 255, 0.16),
+      },
+      D2D1_GRADIENT_STOP {
+        position: 1.0,
+        color: gfx::color(255, 255, 255, 0.05),
+      },
+    ];
+    let stops = dc.CreateGradientStopCollection(
+      &stops,
+      D2D1_COLOR_SPACE_SRGB,
+      D2D1_COLOR_SPACE_SRGB,
+      D2D1_BUFFER_PRECISION_8BPC_UNORM_SRGB,
+      D2D1_EXTEND_MODE_CLAMP,
+      D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+    )?;
+    let border = dc.CreateLinearGradientBrush(
+      &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+        startPoint: Vector2 { x: 0.0, y: 0.0 },
+        endPoint: Vector2 { x: 0.0, y: h },
+      },
+      None,
+      &stops,
+    )?;
     let stroke = d(1).max(1.0);
     let pill = D2D1_ROUNDED_RECT {
       rect: gfx::rect_f(
@@ -700,6 +814,25 @@ fn draw_search_box(
     };
     dc.FillRoundedRectangle(&pill, &fill);
     dc.DrawRoundedRectangle(&pill, &border, stroke, None);
+
+    // Focused: an accent line along the bottom, following the pill's curve
+    // (the pill filled in the accent colour, clipped to its bottom edge).
+    if focused {
+      let accent = dc.CreateSolidColorBrush(&sb.accent, None)?;
+      dc.PushAxisAlignedClip(
+        &gfx::rect_f(0.0, h - d(2), w, h),
+        D2D1_ANTIALIAS_MODE_ALIASED,
+      );
+      dc.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+          rect: gfx::rect_f(0.0, 0.0, w, h),
+          radiusX: h / 2.0,
+          radiusY: h / 2.0,
+        },
+        &accent,
+      );
+      dc.PopAxisAlignedClip();
+    }
 
     // Search glyph on the left.
     let pad = d(SEARCH_PADDING);
@@ -715,8 +848,45 @@ fn draw_search_box(
       DWRITE_MEASURING_MODE_NATURAL,
     );
 
+    // Clear button on the right, while there's text.
+    let button = clear_button(dpi, w, h);
+    let right = if field.is_empty() {
+      w - pad
+    } else {
+      if hover == SearchHit::Clear {
+        let hot = dc.CreateSolidColorBrush(&gfx::color(255, 255, 255, 0.08), None)?;
+        dc.FillRoundedRectangle(
+          &D2D1_ROUNDED_RECT {
+            rect: gfx::rect_f(
+              button.left,
+              button.top,
+              button.left + button.width,
+              button.top + button.height,
+            ),
+            radiusX: button.width / 2.0,
+            radiusY: button.height / 2.0,
+          },
+          &hot,
+        );
+      }
+      let x_format = gfx.text_format_in(w!("Segoe Fluent Icons"), d(10))?;
+      dc.DrawText(
+        &[0xE711],
+        &x_format,
+        &gfx::rect_f(
+          button.left,
+          button.top,
+          button.left + button.width,
+          button.top + button.height,
+        ),
+        &dim,
+        D2D1_DRAW_TEXT_OPTIONS_NONE,
+        DWRITE_MEASURING_MODE_NATURAL,
+      );
+      button.left - d(4)
+    };
+
     let left = pad + glyph_size + d(10);
-    let right = w - pad;
     let caret_w = stroke;
     let avail = right - left - caret_w;
     let st = search_text(gfx, dpi, h, field)?;
@@ -729,6 +899,7 @@ fn draw_search_box(
     };
     // Scroll just enough to keep the caret in view, and no further than
     // the end of the text.
+    let scroll = &sb.scroll;
     let mut s = scroll.get();
     s = s.min(st.caret).max(st.caret - avail);
     s = s.min((text_w - avail).max(0.0)).max(0.0);
@@ -766,11 +937,12 @@ fn draw_search_box(
       );
     }
     dc.PopAxisAlignedClip();
+    dc.SetTransform(&base);
   }
   Ok(())
 }
 
-/// Redraws the search box for the current text and focus.
+/// Redraws the search box for the current text, focus and hover.
 fn draw_search(o: &Overlay) {
   let (Some(scene), Some(search)) = (&o.scene, &o.search) else {
     return;
@@ -781,16 +953,26 @@ fn draw_search(o: &Overlay) {
       &scene.gfx,
       dc,
       dpi,
-      search.width,
-      search.height,
+      search,
       &o.field,
       o.highlight.is_none(),
       o.caret_on,
-      &search.scroll,
+      o.search_hover,
     )
   });
   if let Err(e) = result {
     log!("drawing search box failed: {e}");
+  }
+}
+
+/// Redraws the search box and shows the result, for changes that move
+/// nothing else.
+fn refresh_search(o: &Overlay) {
+  draw_search(o);
+  if let Some(scene) = &o.scene {
+    unsafe {
+      let _ = scene.gfx.dcomp.Commit();
+    }
   }
 }
 
@@ -813,34 +995,137 @@ fn on_blink() {
       return;
     }
     o.caret_on = !o.caret_on;
-    draw_search(o);
-    if let Some(scene) = &o.scene {
-      unsafe {
-        let _ = scene.gfx.dcomp.Commit();
-      }
-    }
+    refresh_search(o);
   });
 }
 
-/// Creates the search box's surface at `rect`, in client coordinates.
+/// Creates the search box's surface for a pill at `rect`, in client
+/// coordinates, with room around it for its shadow.
 fn setup_search(o: &mut Overlay, rect: RectF) -> Result<()> {
   let Some(scene) = &o.scene else {
     return Ok(());
   };
-  let surface = scene.gfx.surface(rect.width as i32, rect.height as i32)?;
+  let dpi = unsafe { GetDpiForWindow(o.hwnd) };
+  let margin = scale(dpi, SEARCH_SHADOW_MARGIN) as f32;
+  let size = (
+    (rect.width + 2.0 * margin) as i32,
+    (rect.height + 2.0 * margin) as i32,
+  );
+  let surface = scene.gfx.surface(size.0, size.1)?;
   unsafe {
     scene.search.SetContent(&surface)?;
-    scene.search.SetOffsetX2(rect.left)?;
-    scene.search.SetOffsetY2(rect.top)?;
+    scene.search.SetOffsetX2(rect.left - margin)?;
+    scene.search.SetOffsetY2(rect.top - margin)?;
   }
+  let shadow = search_shadow(&scene.gfx, dpi, size, margin, rect)
+    .inspect_err(|e| log!("search box shadow failed: {e}"))
+    .ok();
   o.search = Some(SearchBox {
     surface,
+    left: rect.left,
+    top: rect.top,
     width: rect.width,
     height: rect.height,
+    margin,
     scroll: Cell::new(0.0),
+    shadow,
+    accent: accent_color(),
   });
   draw_search(o);
   Ok(())
+}
+
+/// A soft shadow below the pill, drawn once per show: the pill's shape
+/// blurred and moved down a little, with the pill itself cut out so the
+/// translucent fill doesn't darken.
+fn search_shadow(
+  gfx: &Gfx,
+  dpi: u32,
+  size: (i32, i32),
+  margin: f32,
+  rect: RectF,
+) -> Result<ID2D1Bitmap1> {
+  let pill = D2D1_ROUNDED_RECT {
+    rect: gfx::rect_f(margin, margin, margin + rect.width, margin + rect.height),
+    radiusX: rect.height / 2.0,
+    radiusY: rect.height / 2.0,
+  };
+  let shape = gfx.target_bitmap(size.0, size.1)?;
+  let shadow = gfx.target_bitmap(size.0, size.1)?;
+  unsafe {
+    let dc = &gfx.dc;
+    dc.SetTarget(&shape);
+    dc.BeginDraw();
+    dc.Clear(None);
+    let black = dc.CreateSolidColorBrush(&gfx::color(0, 0, 0, 1.0), None)?;
+    dc.FillRoundedRectangle(&pill, &black);
+    dc.EndDraw(None, None)?;
+
+    dc.SetTarget(&shadow);
+    dc.BeginDraw();
+    dc.Clear(None);
+    let effect = dc.CreateEffect(&CLSID_D2D1Shadow)?;
+    effect.SetInput(0, &shape, true);
+    let sigma = SEARCH_SHADOW_BLUR * dpi as f32 / 96.0;
+    effect.SetValue(
+      D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0 as u32,
+      D2D1_PROPERTY_TYPE_FLOAT,
+      &sigma.to_le_bytes(),
+    )?;
+    let colour: Vec<u8> = [0.0f32, 0.0, 0.0, SEARCH_SHADOW_OPACITY]
+      .iter()
+      .flat_map(|c| c.to_le_bytes())
+      .collect();
+    effect.SetValue(
+      D2D1_SHADOW_PROP_COLOR.0 as u32,
+      D2D1_PROPERTY_TYPE_VECTOR4,
+      &colour,
+    )?;
+    let offset = Vector2 {
+      x: 0.0,
+      y: scale(dpi, SEARCH_SHADOW_OFFSET) as f32,
+    };
+    dc.DrawImage(
+      &effect.GetOutput()?,
+      Some(&offset),
+      None,
+      D2D1_INTERPOLATION_MODE_LINEAR,
+      D2D1_COMPOSITE_MODE_SOURCE_OVER,
+    );
+    // Cut the pill out of its shadow.
+    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+    let clear = dc.CreateSolidColorBrush(&gfx::color(0, 0, 0, 0.0), None)?;
+    dc.FillRoundedRectangle(&pill, &clear);
+    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    dc.EndDraw(None, None)?;
+    dc.SetTarget(None);
+  }
+  Ok(shadow)
+}
+
+/// The Windows accent colour, in the lighter shade Windows 11 uses for
+/// accents in dark mode, or its default blue if it can't be read.
+fn accent_color() -> D2D1_COLOR_F {
+  // AccentPalette holds eight RGBA shades, lightest first; dark mode uses
+  // the second.
+  let mut palette = [0u8; 32];
+  let mut len = palette.len() as u32;
+  let ok = unsafe {
+    RegGetValueW(
+      HKEY_CURRENT_USER,
+      w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
+      w!("AccentPalette"),
+      RRF_RT_REG_BINARY,
+      None,
+      Some(palette.as_mut_ptr() as _),
+      Some(&mut len),
+    )
+  };
+  if ok.is_ok() && len >= 8 {
+    gfx::color(palette[4], palette[5], palette[6], 1.0)
+  } else {
+    gfx::color(0x60, 0xCD, 0xFF, 1.0)
+  }
 }
 
 /// Where a slot is drawn at the given openness, before any hover lift.
@@ -1046,6 +1331,7 @@ pub fn show(include_minimized: bool, animate: bool) {
     o.high_surrogate = None;
     o.highlight = None;
     o.hovered = None;
+    o.search_hover = SearchHit::Outside;
     reset_blink(o);
     // Nothing is hovered until the mouse actually moves.
     unsafe {
@@ -1388,8 +1674,25 @@ fn hand_off(target: HWND, topmost: bool) {
 fn on_click(lparam: LPARAM) {
   let x = (lparam.0 & 0xFFFF) as i16 as f32;
   let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-  let (handing_off, hit) = with(|o| (o.handing_off, hit_test(o, x, y)));
+  let (handing_off, search, hit) =
+    with(|o| (o.handing_off, search_hit(o, x, y), hit_test(o, x, y)));
   if handing_off {
+    return;
+  }
+  // The search box: the clear button clears it; anywhere else focuses it.
+  if search != SearchHit::Outside {
+    with(|o| {
+      reset_blink(o);
+      set_highlight(o, None);
+      if search == SearchHit::Clear {
+        o.field.clear();
+        // The button goes with the text.
+        o.search_hover = SearchHit::Box;
+        update_filter(o);
+      } else {
+        refresh_search(o);
+      }
+    });
     return;
   }
   match hit {
@@ -1533,6 +1836,15 @@ fn on_mouse_move() {
     if pt != o.last_cursor {
       o.last_cursor = pt;
       hover_from_cursor(o);
+      let mut client = pt;
+      unsafe {
+        let _ = ScreenToClient(o.hwnd, &mut client);
+      }
+      let hit = search_hit(o, client.x as f32, client.y as f32);
+      if hit != o.search_hover {
+        o.search_hover = hit;
+        refresh_search(o);
+      }
     }
     (!std::mem::replace(&mut o.tracking_leave, true)).then_some(o.hwnd)
   });
@@ -2016,11 +2328,26 @@ fn on_middle_click(lparam: LPARAM) {
   });
 }
 
-/// Arrow over the backdrop, pointing hand over a window or card.
+/// Arrow over the backdrop and the search box's clear button, text cursor
+/// over the rest of the box, pointing hand over a window or card.
 fn update_cursor() {
-  let over_slot = with(|o| !o.handing_off && slot_under_cursor(o).is_some());
+  let cursor = with(|o| {
+    if o.handing_off {
+      return IDC_ARROW;
+    }
+    match o.search_hover {
+      SearchHit::Box => return IDC_IBEAM,
+      SearchHit::Clear => return IDC_ARROW,
+      SearchHit::Outside => {}
+    }
+    if slot_under_cursor(o).is_some() {
+      IDC_HAND
+    } else {
+      IDC_ARROW
+    }
+  });
   unsafe {
-    if let Ok(cursor) = LoadCursorW(None, if over_slot { IDC_HAND } else { IDC_ARROW }) {
+    if let Ok(cursor) = LoadCursorW(None, cursor) {
       SetCursor(Some(cursor));
     }
   }
@@ -2059,6 +2386,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
       with(|o| {
         o.tracking_leave = false;
         set_hover(o, None);
+        if o.search_hover != SearchHit::Outside {
+          o.search_hover = SearchHit::Outside;
+          refresh_search(o);
+        }
       });
       LRESULT(0)
     }
