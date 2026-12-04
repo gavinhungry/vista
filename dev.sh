@@ -10,7 +10,7 @@ usage() {
 Usage: ./dev.sh <command> [args]
 
   build [cargo args]  stop any running copy, build, then print the exe path
-                      (e.g. --release)
+                      (e.g. --release or -r)
   start [--admin] [cargo args]
                       stop any running copy, build, then launch; unelevated,
                       or as administrator with --admin (a UAC prompt)
@@ -61,7 +61,7 @@ stop_running() {
 profile() {
   local arg
   for arg in "$@"; do
-    if [[ $arg == --release ]]; then
+    if [[ $arg == --release || $arg == -r ]]; then
       echo release
       return
     fi
