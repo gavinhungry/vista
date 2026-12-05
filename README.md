@@ -65,14 +65,17 @@ required, except for `F13`-`F24`, which can be used on their own (`"F13"`).
 
 With `previews = "capture"`, vista captures each window and scales it itself,
 which is sharper than Windows' own thumbnails. It uses roughly 10-15 MB of GPU
-memory per window while the overview is open. By default, the opening animation
-uses live Windows thumbnails and captures start when the grid settles. Set
-`open_close_previews = "capture"` to start captures immediately. The option only
-matters when the overview animates open: with `animations` on, by Windows'
-setting (`"system"`) or with `"on"`. `previews = "thumbnails"` keeps using those
-thumbnails: lighter, but softer when windows are scaled down. Capture falls back
-to thumbnails for any window it can't capture, or entirely if "Screenshot
-borders" access for vista is turned off in Windows' privacy settings.
+memory per window while the overview is open. By default, live Windows
+thumbnails carry the opening and closing animations, which is smoother: captures
+start when the grid settles, and give way to the thumbnails again as it closes.
+Set `open_close_previews = "capture"` to use captures throughout: sharper while
+moving, but it can drop frames. The option only matters when the overview
+animates open and closed: with `animations` on, by Windows' setting
+(`"system"`) or with `"on"`. Other movement, such as the hover zoom, stays on
+captures either way. `previews = "thumbnails"` keeps using the thumbnails:
+lighter, but softer when windows are scaled down. Capture falls back to
+thumbnails for any window it can't capture, or entirely if "Screenshot borders"
+access for vista is turned off in Windows' privacy settings.
 
 Development
 -----------

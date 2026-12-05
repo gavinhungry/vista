@@ -57,6 +57,10 @@ const BUFFERS: i32 = 2;
 /// can leave a frame with neither: a flash.
 pub const HANDOVER: Duration = Duration::from_millis(100);
 pub const BLEND: Duration = Duration::from_millis(140);
+/// The other way round: how long a capture stays over its thumbnail once
+/// that is shown again to carry an animation, for the same reason. It's
+/// short because the capture is only stretched meanwhile, not redrawn.
+const HANDBACK: Duration = Duration::from_millis(30);
 
 /// Set while a "new frames" message is waiting, so a busy window doesn't
 /// flood the message queue with them.
@@ -233,6 +237,8 @@ pub struct Capture {
   /// Start of the current uninterrupted period displayed over the thumbnail.
   shown_since: Option<Instant>,
   blend_duration: Duration,
+  /// When it began giving way to its thumbnail for an animation.
+  set_aside_since: Option<Instant>,
 }
 
 impl Capture {
@@ -251,6 +257,7 @@ impl Capture {
       drawn_radius: 0.0,
       shown_since: None,
       blend_duration: Duration::ZERO,
+      set_aside_since: None,
     }
   }
 
@@ -277,6 +284,23 @@ impl Capture {
       self.shown_since = Some(Instant::now());
     }
     Ok(())
+  }
+
+  /// Whether to go on showing while set aside for an animation that the
+  /// thumbnail carries: for `HANDBACK` from the first call, if it was
+  /// showing. Once hidden it stays hidden until `resume`.
+  pub fn set_aside(&mut self) -> bool {
+    self.shown_since.is_some()
+      && self
+        .set_aside_since
+        .get_or_insert_with(Instant::now)
+        .elapsed()
+        < HANDBACK
+  }
+
+  /// Ends `set_aside`: the capture is shown and redrawn as usual again.
+  pub fn resume(&mut self) {
+    self.set_aside_since = None;
   }
 
   /// Time spent preparing frames while occluded doesn't count toward the

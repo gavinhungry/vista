@@ -23,10 +23,10 @@ animations = "system"
 # Use "capture" for sharper previews or "thumbnails" to use less GPU memory.
 previews = "capture"
 
-# Use "thumbnails" while the overview opens, which is smoother, or "capture"
-# to start captures at once. Only applies when previews = "capture"
+# Use "thumbnails" while the overview opens and closes, which is smoother, or
+# "capture" to stay sharp throughout. Only applies when previews = "capture"
 # and animations are on (Windows' setting with "system", or "on"), since the
-# overview doesn't animate open otherwise.
+# overview doesn't animate open or closed otherwise.
 open_close_previews = "thumbnails"
 "#;
 
@@ -104,7 +104,7 @@ pub struct Config {
   pub show_taskbar: bool,
   pub animations: Animations,
   pub previews: Previews,
-  /// What draws the previews while the overview animates open; only
+  /// What draws the previews while the overview opens and closes; only
   /// differs from `previews` when that is `Capture`.
   pub open_close_previews: Previews,
 }

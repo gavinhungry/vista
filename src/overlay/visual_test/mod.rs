@@ -461,6 +461,47 @@ fn overview() {
   );
   settle();
   assert!(!is_visible());
+
+  if mode == Previews::Capture {
+    // Thumbnails carry the animations by default: closing sets each capture
+    // aside for its thumbnail, and reopening brings the captures back once
+    // the grid has settled.
+    let took_over = || {
+      let began = Instant::now();
+      while with(|o| o.stack.moving(app).is_none_or(|l| l.visible())) {
+        pump();
+        present();
+        assert!(
+          began.elapsed() < Duration::from_secs(3),
+          "the capture never took over from its thumbnail"
+        );
+      }
+    };
+    show(&config(mode));
+    settle();
+    took_over();
+    close();
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(80) {
+      pump();
+      tick();
+      present();
+    }
+    with(|o| {
+      let slot = o.slots.iter().find(|s| s.window.hwnd == app).unwrap();
+      assert!(o.animation.is_some() && o.stack.moving(app).unwrap().visible());
+      assert!(
+        !slot.capture.borrow().as_ref().unwrap().handed_over(),
+        "the capture is still showing while closing"
+      );
+    });
+    show(&config(mode));
+    settle();
+    took_over();
+    close();
+    settle();
+    assert!(!is_visible());
+  }
   taskbar_and_deactivation(mode, HWND(number("VISTA_PROBE_INCOMING") as _));
 }
 

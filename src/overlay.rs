@@ -377,6 +377,9 @@ struct Overlay {
   /// for how many windows, to log how long it took.
   capture_rx: Option<capture::Startup>,
   capture_start: Option<(Instant, usize)>,
+  /// What draws the previews while the overview opens and closes. With
+  /// thumbnails, the captures are set aside for those animations.
+  open_close_previews: Previews,
   /// On an animated fresh open, the live thumbnails carry the movement.
   /// Start WGC only once we commit the settled grid.
   defer_captures: bool,
@@ -526,6 +529,7 @@ pub fn create() -> Result<()> {
       previews: Previews::default(),
       capture_rx: None,
       capture_start: None,
+      open_close_previews: Previews::default(),
       defer_captures: false,
       capture_began: None,
       captures_live: Cell::new(false),
@@ -808,10 +812,13 @@ fn apply(o: &Overlay, openness: f32) {
   let lift = scale(unsafe { GetDpiForWindow(o.hwnd) }, HOVER_LIFT) as f32;
   let live = capture_switch(o);
   let showing = captures_showing(o, openness, lift, live, false);
+  // With thumbnails for animations, they carry the opening and the closing:
+  // the captures are set aside, and every thumbnail stays visible.
+  let set_aside = o.open_close_previews == Previews::Thumbnails && o.animation.is_some();
   // A popup can start overlapping halfway through close, long after the
   // first refresh. Keep a positioned backup under just those captures that
   // might have to give way before landing.
-  let landing = (live && o.animation.as_ref().is_some_and(|a| a.to == 0.0))
+  let landing = (live && !set_aside && o.animation.as_ref().is_some_and(|a| a.to == 0.0))
     .then(|| captures_showing(o, openness, lift, live, true));
   let mut newly_ready = false;
   let mut waiting = false;
@@ -829,7 +836,7 @@ fn apply(o: &Overlay, openness: f32) {
           let opacity = shown.max(1.0 - openness);
           // A showing capture covers the thumbnail, which (with its corner
           // caps) is hidden once captures have shown for `HANDOVER`.
-          newly_ready |= place_capture(scene, slot, r, opacity, show_capture, o.animate);
+          newly_ready |= place_capture(scene, slot, r, opacity, show_capture, o.animate, set_aside);
           // Each capture also needs to have shown for a moment itself, for
           // windows that appear after the rest have switched over.
           let complete = slot
@@ -837,9 +844,9 @@ fn apply(o: &Overlay, openness: f32) {
             .borrow()
             .as_ref()
             .is_some_and(|c| c.handed_over());
-          waiting |= show_capture && opacity > 0.0 && !complete;
+          waiting |= !set_aside && show_capture && opacity > 0.0 && !complete;
           let hide_thumbnail =
-            show_capture && landing.as_ref().is_none_or(|safe| safe[i]) && complete;
+            !set_aside && show_capture && landing.as_ref().is_none_or(|safe| safe[i]) && complete;
           if let Some(layer) = o.stack.moving(slot.window.hwnd) {
             let screen = Rect::from(r.to_rect()).offset(o.origin.left, o.origin.top);
             layer.place(screen, o.origin, if hide_thumbnail { 0.0 } else { opacity });
@@ -887,6 +894,10 @@ fn apply(o: &Overlay, openness: f32) {
 /// (rounded), so it's never resampled: it's only positioned, on whole
 /// pixels. Drawn even while hidden, so it's ready when shown. Shown only if
 /// `show`.
+///
+/// While `set_aside` for an animation carried by the thumbnails, it isn't
+/// drawn at all, which would cost that animation frames: one still showing
+/// is stretched over its thumbnail for a moment, then hidden.
 fn place_capture(
   scene: &Scene,
   slot: &Slot,
@@ -894,6 +905,7 @@ fn place_capture(
   opacity: f32,
   show: bool,
   animate: bool,
+  set_aside: bool,
 ) -> bool {
   let mut capture = slot.capture.borrow_mut();
   let Some(capture) = capture.as_mut() else {
@@ -902,15 +914,21 @@ fn place_capture(
   let ready = capture.ready();
   let size = (r.width.round() as i32, r.height.round() as i32);
   let scale = r.width / slot.window.rect.width().max(1) as f32;
-  if let Err(e) = capture.draw(
-    &scene.gfx,
-    size,
-    slot.radius * scale,
-    corners::BORDER_ALLOWANCE * scale,
-  ) {
-    log!("drawing capture of {:?} failed: {e}", slot.window.title);
-  }
-  // Scaled only if drawing at this size failed.
+  let show = if set_aside {
+    show && capture.set_aside()
+  } else {
+    capture.resume();
+    if let Err(e) = capture.draw(
+      &scene.gfx,
+      size,
+      slot.radius * scale,
+      corners::BORDER_ALLOWANCE * scale,
+    ) {
+      log!("drawing capture of {:?} failed: {e}", slot.window.title);
+    }
+    show
+  };
+  // Scaled only if it wasn't drawn at this size: set aside, or it failed.
   let s = if capture.drawn == size {
     1.0
   } else {
@@ -1465,6 +1483,7 @@ pub fn show(config: &Config) {
     let _ = SetFocus(Some(hwnd));
   }
   with(|o| {
+    o.open_close_previews = config.open_close_previews;
     o.defer_captures = config.open_close_previews == Previews::Thumbnails
       && animate
       && config.previews == Previews::Capture;
@@ -1953,6 +1972,8 @@ pub fn tick() {
       if std::mem::take(&mut o.defer_captures) {
         start_captures(o);
       }
+      // Captures set aside for a reopening come back now it has settled.
+      apply(o, o.openness);
     }
     false
   });
