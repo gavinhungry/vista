@@ -112,6 +112,24 @@ impl Gfx {
     }
   }
 
+  /// Draws into `target` with the offscreen context, `self.dc`. The draw is
+  /// ended and the target released even if `f` fails, which would otherwise
+  /// leave the context mid-draw and every later use of it failing.
+  pub fn draw_to(
+    &self,
+    target: &ID2D1Bitmap1,
+    f: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
+  ) -> Result<()> {
+    unsafe {
+      self.dc.SetTarget(target);
+      self.dc.BeginDraw();
+      let result = f(&self.dc);
+      let ended = self.dc.EndDraw(None, None);
+      self.dc.SetTarget(None);
+      result.and(ended)
+    }
+  }
+
   /// A bitmap that can be drawn into with `self.dc` and used as an effect
   /// input.
   pub fn target_bitmap(&self, width: i32, height: i32) -> Result<ID2D1Bitmap1> {

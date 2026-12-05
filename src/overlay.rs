@@ -1317,17 +1317,13 @@ fn search_shadow(
   };
   let shape = gfx.target_bitmap(size.0, size.1)?;
   let shadow = gfx.target_bitmap(size.0, size.1)?;
-  unsafe {
-    let dc = &gfx.dc;
-    dc.SetTarget(&shape);
-    dc.BeginDraw();
+  gfx.draw_to(&shape, |dc| unsafe {
     dc.Clear(None);
     let black = dc.CreateSolidColorBrush(&gfx::color(0, 0, 0, 1.0), None)?;
     dc.FillRoundedRectangle(&pill, &black);
-    dc.EndDraw(None, None)?;
-
-    dc.SetTarget(&shadow);
-    dc.BeginDraw();
+    Ok(())
+  })?;
+  gfx.draw_to(&shadow, |dc| unsafe {
     dc.Clear(None);
     let effect = dc.CreateEffect(&CLSID_D2D1Shadow)?;
     effect.SetInput(0, &shape, true);
@@ -1357,14 +1353,14 @@ fn search_shadow(
       D2D1_INTERPOLATION_MODE_LINEAR,
       D2D1_COMPOSITE_MODE_SOURCE_OVER,
     );
-    // Cut the pill out of its shadow.
-    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+    // Cut the pill out of its shadow. The brush is made first so that
+    // nothing can fail while the blend mode is changed.
     let clear = dc.CreateSolidColorBrush(&gfx::color(0, 0, 0, 0.0), None)?;
+    dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
     dc.FillRoundedRectangle(&pill, &clear);
     dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-    dc.EndDraw(None, None)?;
-    dc.SetTarget(None);
-  }
+    Ok(())
+  })?;
   Ok(shadow)
 }
 

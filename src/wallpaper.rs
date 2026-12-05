@@ -221,10 +221,7 @@ pub fn render(gfx: &Gfx, source: Source) -> Result<Backdrop> {
 
   // Compose the wallpaper as Windows shows it on this monitor.
   let composed = gfx.target_bitmap(mw, mh)?;
-  unsafe {
-    let dc = &gfx.dc;
-    dc.SetTarget(&composed);
-    dc.BeginDraw();
+  gfx.draw_to(&composed, |dc| unsafe {
     dc.Clear(Some(&colorref_to_f(source.color)));
     if let Some(image) = &image {
       let size = image.GetSize();
@@ -239,9 +236,8 @@ pub fn render(gfx: &Gfx, source: Source) -> Result<Backdrop> {
         );
       }
     }
-    dc.EndDraw(None, None)?;
-    dc.SetTarget(None);
-  }
+    Ok(())
+  })?;
 
   let sharp = gfx.surface(mw, mh)?;
   gfx.draw(&sharp, |dc| unsafe {
@@ -257,10 +253,7 @@ pub fn render(gfx: &Gfx, source: Source) -> Result<Backdrop> {
   })?;
 
   let blurred_bitmap = gfx.target_bitmap(mw, mh)?;
-  unsafe {
-    let dc = &gfx.dc;
-    dc.SetTarget(&blurred_bitmap);
-    dc.BeginDraw();
+  gfx.draw_to(&blurred_bitmap, |dc| unsafe {
     dc.Clear(None);
     let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur)?;
     blur.SetInput(0, &composed, true);
@@ -289,9 +282,8 @@ pub fn render(gfx: &Gfx, source: Source) -> Result<Backdrop> {
     );
     let dim = dc.CreateSolidColorBrush(&gfx::color(0, 0, 0, DIM), None)?;
     dc.FillRectangle(&gfx::rect_f(0.0, 0.0, mw as f32, mh as f32), &dim);
-    dc.EndDraw(None, None)?;
-    dc.SetTarget(None);
-  }
+    Ok(())
+  })?;
 
   let blurred = gfx.surface(mw, mh)?;
   gfx.draw(&blurred, |dc| unsafe {
