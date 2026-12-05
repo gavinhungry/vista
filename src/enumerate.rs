@@ -104,6 +104,14 @@ pub struct WindowInfo {
   pub topmost: bool,
 }
 
+impl WindowInfo {
+  /// Identifies the window in the log without its title, which can reveal
+  /// what's open.
+  pub fn label(&self) -> String {
+    format!("{:08X} ({})", self.hwnd.0 as usize, self.process)
+  }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Monitor {
   pub rect: Rect,
@@ -514,10 +522,8 @@ pub fn enumerate(
   }
   for w in &ctx.inventory.windows {
     crate::log!(
-      "  {:08X} {:?} ({}) {}x{} at ({}, {}){}{}",
-      w.hwnd.0 as usize,
-      w.title,
-      w.process,
+      "  {} {}x{} at ({}, {}){}{}",
+      w.label(),
       w.rect.width(),
       w.rect.height(),
       w.rect.left,

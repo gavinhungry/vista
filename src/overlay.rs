@@ -924,7 +924,7 @@ fn place_capture(
       slot.radius * scale,
       corners::BORDER_ALLOWANCE * scale,
     ) {
-      log!("drawing capture of {:?} failed: {e}", slot.window.title);
+      log!("drawing capture of {} failed: {e}", slot.window.label());
     }
     show
   };
@@ -1052,7 +1052,7 @@ fn update_caps(o: &Overlay, scene: &Scene, slot: &Slot, r: RectF, opacity: f32) 
     opacity,
   );
   if let Err(e) = result {
-    log!("corner caps for {:?} failed: {e}", slot.window.title);
+    log!("corner caps for {} failed: {e}", slot.window.label());
   }
 }
 
@@ -1080,7 +1080,7 @@ fn add_window(o: &mut Overlay, window: WindowInfo) {
       height: h,
     };
     let content = make_card(scene, dpi, &window, from).unwrap_or_else(|e| {
-      log!("card for {:?} failed: {e}", window.title);
+      log!("card for {} failed: {e}", window.label());
       Content::None
     });
     (from, content)
@@ -1094,7 +1094,7 @@ fn add_window(o: &mut Overlay, window: WindowInfo) {
   };
   let visible = search::matches(&o.field.text(), &window.title, &window.process);
   let work = enumerate::primary_monitor().work;
-  log!("{:?} appeared", window.title);
+  log!("{} appeared", window.label());
   let hwnd = window.hwnd;
   let captured = !window.minimized;
   // It starts where it is; `relayout` gives it a place in the grid.
@@ -1193,7 +1193,7 @@ fn on_any_window_event(o: &mut Overlay, event: u32, hwnd: HWND) {
         return;
       }
       if let Some(index) = index {
-        log!("{:?} closed", o.slots[index].window.title);
+        log!("{} closed", o.slots[index].window.label());
         remove_slot(o, index);
         relayout(o);
       }
@@ -1399,7 +1399,7 @@ pub fn show(config: &Config) {
           height: h,
         };
         let content = make_card(scene, dpi, window, to).unwrap_or_else(|e| {
-          log!("card for {:?} failed: {e}", window.title);
+          log!("card for {} failed: {e}", window.label());
           Content::None
         });
         (from, content)
@@ -1564,11 +1564,11 @@ fn on_captures_started() {
       .map(|rx| rx.try_iter().map(|item| (item, true)).collect())
       .unwrap_or_default();
     for ((request, started), counted) in initial.into_iter().chain(late) {
-      let title = o
+      let label = o
         .slots
         .iter()
         .find(|s| s.capture_request == request)
-        .map(|s| s.window.title.clone());
+        .map(|s| s.window.label());
       match started {
         Ok(started) => {
           if let Err(started) = attach_capture(o, request, started) {
@@ -1576,7 +1576,7 @@ fn on_captures_started() {
           }
         }
         // E.g. an elevated window while vista isn't; its thumbnail stays.
-        Err(e) => log!("capturing {:?} failed: {e}", title.unwrap_or_default()),
+        Err(e) => log!("capturing {} failed: {e}", label.unwrap_or_default()),
       }
       if counted && let Some((_, remaining)) = &mut o.capture_start {
         *remaining -= 1;
@@ -2086,8 +2086,8 @@ fn replace_card(o: &mut Overlay, index: usize) {
   let hwnd = o.slots[index].window.hwnd;
   let Some(rect) = enumerate::frame_bounds(hwnd) else {
     log!(
-      "no frame bounds after restoring {:?}",
-      o.slots[index].window.title
+      "no frame bounds after restoring {}",
+      o.slots[index].window.label()
     );
     return;
   };
@@ -2181,7 +2181,7 @@ fn focus(hwnd: HWND) {
 fn activate(index: usize) {
   let (target, minimized) = with(|o| {
     let window = &o.slots[index].window;
-    log!("activating {:?}", window.title);
+    log!("activating {}", window.label());
     o.handing_off = true;
     (window.hwnd, window.minimized)
   });
@@ -2502,11 +2502,11 @@ fn watch_close(o: &mut Overlay, index: usize) -> Option<(HWND, u32, bool)> {
       WINEVENT_OUTOFCONTEXT,
     );
     if hook.is_invalid() {
-      log!("SetWinEventHook for {:?} failed", slot.window.title);
+      log!("SetWinEventHook for {} failed", slot.window.label());
       return None;
     }
     slot.watch = Some(hook);
-    log!("closing {:?}", slot.window.title);
+    log!("closing {}", slot.window.label());
     Some((hwnd, pid, hosted))
   }
 }
@@ -2606,7 +2606,7 @@ fn on_window_event(hook: HWINEVENTHOOK, event: u32, hwnd: HWND) {
           && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
           && unsafe { GetAncestor(hwnd, GA_ROOTOWNER) } == target =>
       {
-        log!("{:?} is asking something", o.slots[index].window.title);
+        log!("{} is asking something", o.slots[index].window.label());
         Some(hwnd)
       }
       _ => None,
@@ -2676,7 +2676,7 @@ fn redraw_resized_cards(o: &mut Overlay) {
     });
     match result {
       Ok(()) => card.drawn_width = size.width,
-      Err(e) => log!("redrawing card for {:?} failed: {e}", slot.window.title),
+      Err(e) => log!("redrawing card for {} failed: {e}", slot.window.label()),
     }
   }
 }
