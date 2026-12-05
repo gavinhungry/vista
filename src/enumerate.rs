@@ -40,6 +40,16 @@ impl Rect {
       && other.top < self.bottom
   }
 
+  /// Moved by (`dx`, `dy`), e.g. between screen and client coordinates.
+  pub fn offset(self, dx: i32, dy: i32) -> Rect {
+    Rect {
+      left: self.left + dx,
+      top: self.top + dy,
+      right: self.right + dx,
+      bottom: self.bottom + dy,
+    }
+  }
+
   pub fn intersection(self, other: Rect) -> Option<Rect> {
     let rect = Rect {
       left: self.left.max(other.left),
@@ -254,13 +264,7 @@ fn restored_rect(hwnd: HWND, monitor: &Monitor) -> Option<Rect> {
   unsafe { GetWindowPlacement(hwnd, &mut wp).ok()? };
   let dx = monitor.work.left - monitor.rect.left;
   let dy = monitor.work.top - monitor.rect.top;
-  let r: Rect = wp.rcNormalPosition.into();
-  Some(Rect {
-    left: r.left + dx,
-    top: r.top + dy,
-    right: r.right + dx,
-    bottom: r.bottom + dy,
-  })
+  Some(Rect::from(wp.rcNormalPosition).offset(dx, dy))
 }
 
 pub fn process_id(hwnd: HWND) -> u32 {
@@ -572,6 +576,17 @@ mod tests {
       role,
       selection,
     }
+  }
+
+  #[test]
+  fn offset_moves_without_resizing() {
+    let r = rect(-80, 20, 120, 76);
+    assert_eq!(r.offset(30, -45), rect(-50, -25, 150, 31));
+    assert_eq!(r.offset(30, -45).offset(-30, 45), r);
+    assert_eq!(
+      (r.offset(7, 9).width(), r.offset(7, 9).height()),
+      (r.width(), r.height())
+    );
   }
 
   #[test]

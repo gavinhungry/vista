@@ -1511,11 +1511,7 @@ fn apply(o: &Overlay, openness: f32) {
           let hide_thumbnail =
             show_capture && landing.as_ref().is_none_or(|safe| safe[i]) && complete;
           if let Some(layer) = o.stack.moving(slot.window.hwnd) {
-            let mut screen = Rect::from(r.to_rect());
-            screen.left += o.origin.left;
-            screen.right += o.origin.left;
-            screen.top += o.origin.top;
-            screen.bottom += o.origin.top;
+            let screen = Rect::from(r.to_rect()).offset(o.origin.left, o.origin.top);
             layer.place(screen, o.origin, if hide_thumbnail { 0.0 } else { opacity });
           }
           let caps = if hide_thumbnail || openness < 1.0 {
@@ -1652,9 +1648,7 @@ fn captures_showing(
     if matches!(source.role, Role::Stationary | Role::Taskbar)
       && (o.detail_alpha > 0.0 || through_landing)
     {
-      let mut r = RectF::from(source.frame);
-      r.left -= o.origin.left as f32;
-      r.top -= o.origin.top as f32;
+      let r = RectF::from(source.frame.offset(-o.origin.left, -o.origin.top));
       above.push((r, None));
     }
     if source.role != Role::Moving {
@@ -1725,12 +1719,7 @@ fn add_window(o: &mut Overlay, window: WindowInfo) {
     let _ = GetWindowRect(o.hwnd, &mut origin);
     let _ = GetClientRect(o.hwnd, &mut client);
   }
-  let layout_rect = Rect {
-    left: window.rect.left - origin.left,
-    top: window.rect.top - origin.top,
-    right: window.rect.right - origin.left,
-    bottom: window.rect.bottom - origin.top,
-  };
+  let layout_rect = window.rect.offset(-origin.left, -origin.top);
   let (from, content) = if window.minimized {
     // A card grows in from the bottom centre, as when the overview opens;
     // it's redrawn at its slot size once laid out.
@@ -1990,12 +1979,7 @@ pub fn show(config: &Config) {
 
   // Layout, input and source cropping share this overlay-client origin.
   let mon = monitor.rect;
-  let to_client = |r: Rect| Rect {
-    left: r.left - origin.left,
-    top: r.top - origin.top,
-    right: r.right - origin.left,
-    bottom: r.bottom - origin.top,
-  };
+  let to_client = |r: Rect| r.offset(-origin.left, -origin.top);
   let pad = scale(dpi, 48);
   let work = to_client(origin);
   // The search box sits at the top centre; the grid goes below it.
@@ -2439,12 +2423,7 @@ fn refresh_stack() {
           return false;
         }
         slot.window.rect = s.frame;
-        slot.from = RectF {
-          left: (s.frame.left - o.origin.left) as f32,
-          top: (s.frame.top - o.origin.top) as f32,
-          width: s.frame.width() as f32,
-          height: s.frame.height() as f32,
-        };
+        slot.from = RectF::from(s.frame.offset(-o.origin.left, -o.origin.top));
       } else {
         // A newly shown window can contribute pixels before it gets a slot.
         // Its initial SHOW notification may have been consumed while yielding
@@ -2745,12 +2724,7 @@ fn to_client(o: &Overlay, r: Rect) -> RectF {
   unsafe {
     let _ = GetWindowRect(o.hwnd, &mut origin);
   }
-  RectF::from(Rect {
-    left: r.left - origin.left,
-    top: r.top - origin.top,
-    right: r.right - origin.left,
-    bottom: r.bottom - origin.top,
-  })
+  RectF::from(r.offset(-origin.left, -origin.top))
 }
 
 /// Turns a restored window's card into a live thumbnail that animates from
