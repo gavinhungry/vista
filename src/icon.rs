@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -36,11 +37,38 @@ pub struct Icon {
   pub pixels: Vec<u8>,
 }
 
-/// Shell lookups by (source, size). `None` records a failed lookup.
-type Cache = HashMap<(String, i32), Option<Rc<Icon>>>;
+/// How long a failed lookup is remembered before it's tried again.
+const RETRY: Duration = Duration::from_secs(60);
+/// Lookups kept before the cache is emptied. Icon sizes follow the layout,
+/// so one app can account for several.
+const CACHE_LIMIT: usize = 128;
+
+/// A shell lookup: its source and the size asked for.
+type Key = (String, i32);
+/// What a lookup found; `None` records a failed one.
+type Found = Option<Rc<Icon>>;
+
+/// Shell lookups, and when each was made.
+#[derive(Default)]
+struct Cache(HashMap<Key, (Found, Instant)>);
+
+impl Cache {
+  /// The remembered result of a lookup, if it should still be used at `now`.
+  fn get(&self, key: &Key, now: Instant) -> Option<Found> {
+    let (icon, at) = self.0.get(key)?;
+    (icon.is_some() || now.duration_since(*at) < RETRY).then(|| icon.clone())
+  }
+
+  fn insert(&mut self, key: Key, icon: Found, now: Instant) {
+    if self.0.len() >= CACHE_LIMIT {
+      self.0.clear();
+    }
+    self.0.insert(key, (icon, now));
+  }
+}
 
 thread_local! {
-  static CACHE: RefCell<Cache> = RefCell::new(HashMap::new());
+  static CACHE: RefCell<Cache> = RefCell::default();
 }
 
 /// Returns the best icon for `hwnd` at `size` pixels square.
@@ -53,7 +81,7 @@ pub fn load(hwnd: HWND, size: i32) -> Option<Rc<Icon>> {
   ];
   for source in sources.into_iter().filter_map(|source| source(hwnd)) {
     let key = (source, size);
-    let cached = CACHE.with_borrow(|c| c.get(&key).cloned());
+    let cached = CACHE.with_borrow(|c| c.get(&key, Instant::now()));
     let icon = match cached {
       Some(icon) => icon,
       None => {
@@ -61,7 +89,7 @@ pub fn load(hwnd: HWND, size: i32) -> Option<Rc<Icon>> {
         if icon.is_none() {
           crate::log!("no shell icon for {:?}", key.0);
         }
-        CACHE.with_borrow_mut(|c| c.insert(key, icon.clone()));
+        CACHE.with_borrow_mut(|c| c.insert(key, icon.clone(), Instant::now()));
         icon
       }
     };
@@ -221,4 +249,49 @@ fn finish(size: i32, mut pixels: Vec<u8>) -> Icon {
     }
   }
   Icon { size, pixels }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn key(n: usize) -> Key {
+    (format!("app {n}"), 64)
+  }
+
+  fn icon() -> Found {
+    Some(Rc::new(Icon {
+      size: 1,
+      pixels: vec![0; 4],
+    }))
+  }
+
+  #[test]
+  fn failures_are_retried_after_a_while_but_icons_are_kept() {
+    let made = Instant::now();
+    let mut cache = Cache::default();
+    cache.insert(key(0), None, made);
+    cache.insert(key(1), icon(), made);
+    assert!(cache.get(&key(2), made).is_none());
+
+    let soon = made + RETRY / 2;
+    assert!(matches!(cache.get(&key(0), soon), Some(None)));
+    assert!(matches!(cache.get(&key(1), soon), Some(Some(_))));
+
+    let later = made + RETRY;
+    assert!(cache.get(&key(0), later).is_none());
+    assert!(matches!(cache.get(&key(1), later), Some(Some(_))));
+  }
+
+  #[test]
+  fn cache_is_bounded() {
+    let now = Instant::now();
+    let mut cache = Cache::default();
+    for n in 0..CACHE_LIMIT * 3 {
+      cache.insert(key(n), icon(), now);
+      assert!(cache.0.len() <= CACHE_LIMIT);
+    }
+    // The newest lookup always survives.
+    assert!(cache.get(&key(CACHE_LIMIT * 3 - 1), now).is_some());
+  }
 }
