@@ -3160,8 +3160,9 @@ fn watch_close(o: &mut Overlay, index: usize) -> Option<(HWND, u32, bool)> {
   if enumerate::process_id(hwnd) != pid || hosted_close::pending(hwnd) {
     return None;
   }
+  // Already watched: it was asked before and is still here, so ask again.
   if slot.watch.is_some() {
-    return hosted.then_some((hwnd, pid, hosted));
+    return Some((hwnd, pid, hosted));
   }
   unsafe {
     let hook = SetWinEventHook(

@@ -770,6 +770,11 @@ fn hosted_close_recovery() {
     hit_test(o, r.left + r.width / 2.0, r.top + r.height / 2.0) == Some(i)
   });
   let recovered = !hosted_close::pending(hwnd) && unsafe { IsWindowVisible(hwnd).as_bool() };
+  // What a second middle-click on it would ask to close.
+  let again = with(|o| {
+    let i = o.slots.iter().position(|s| s.window.hwnd == hwnd)?;
+    watch_close(o, i)
+  });
   finish_close();
   assert!(cycles > 10);
   assert!(recovered, "owner did not recover before test cleanup");
@@ -782,6 +787,11 @@ fn hosted_close_recovery() {
     );
   } else if behavior != "exit" {
     assert!(stayed_open && selectable);
+    assert_eq!(
+      again,
+      Some((hwnd, pid, false)),
+      "a window that stayed open can't be asked to close again"
+    );
   } else {
     assert!(!stayed_open);
   }
