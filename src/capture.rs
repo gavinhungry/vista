@@ -438,6 +438,9 @@ pub struct Capture {
   /// Whether it has been watched long enough to tell if it's fast; until
   /// then it isn't shown, so a fast window never flashes its capture.
   judged: bool,
+  /// Whether fast windows show their thumbnails. If not, captures are
+  /// never fast, and shown without being judged.
+  detect_fast: bool,
   stats: FrameStats,
 }
 
@@ -446,6 +449,7 @@ impl Capture {
     started: Started,
     visual: IDCompositionVisual3,
     image: IDCompositionVisual3,
+    detect_fast: bool,
   ) -> Capture {
     Capture {
       started,
@@ -463,7 +467,8 @@ impl Capture {
       period: None,
       first_collected: None,
       fast: false,
-      judged: false,
+      judged: !detect_fast,
+      detect_fast,
       stats: FrameStats::default(),
     }
   }
@@ -543,6 +548,9 @@ impl Capture {
     }
     while self.recent.front().is_some_and(|&t| now - t > RATE_WINDOW) {
       self.recent.pop_front();
+    }
+    if !self.detect_fast {
+      return None;
     }
     let period = *self
       .period

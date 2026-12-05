@@ -57,6 +57,7 @@ changes.
 | `animations`          | `"system"`      | `"system"` follows Windows' setting, or `"on"`/`"off"` |
 | `previews`            | `"capture"`     | `"thumbnails"` or `"capture"` (see below)              |
 | `open_close_previews` | `"thumbnails"`  | `"thumbnails"` or `"capture"` (see below)              |
+| `fast_previews`       | `"thumbnails"`  | `"thumbnails"` or `"capture"` (see below)              |
 
 Hotkeys are modifiers (`win`, `shift`, `ctrl`, `alt`) joined with `+` to a key,
 e.g. `"ctrl+alt+space"`. Keys can be letters, digits, `F1`-`F24`, or names like
@@ -76,7 +77,11 @@ lighter, but softer when windows are scaled down. Capture falls back to
 thumbnails for any window it can't capture, or entirely if "Screenshot borders"
 access for vista is turned off in Windows' privacy settings. It also shows the
 thumbnail for a window that changes on most of the display's refreshes, such as
-one playing high frame rate video, which a capture can't show smoothly.
+one playing high frame rate video, which a capture can't show smoothly. To tell
+those apart, each capture appears a moment after its window's first frame. Set
+`fast_previews = "capture"` to keep every window on its capture and skip that
+wait, if windows rarely change that fast: those that do may judder, and slow the
+overview's response while they do.
 
 Development
 -----------

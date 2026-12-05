@@ -26,6 +26,11 @@ previews = "capture"
 # Use "thumbnails" for a smoother open and close, or "capture" to stay sharp.
 # Ignored unless previews = "capture" and animations are on.
 open_close_previews = "thumbnails"
+
+# Use "thumbnails" to keep fast-changing windows, like high frame rate video,
+# smooth, or "capture" to keep them sharp and show the rest a moment sooner.
+# Ignored unless previews = "capture".
+fast_previews = "thumbnails"
 "#;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -80,6 +85,7 @@ struct RawConfig {
   animations: Animations,
   previews: Previews,
   open_close_previews: Previews,
+  fast_previews: Previews,
 }
 
 impl Default for RawConfig {
@@ -91,6 +97,7 @@ impl Default for RawConfig {
       animations: Animations::System,
       previews: Previews::Capture,
       open_close_previews: Previews::Thumbnails,
+      fast_previews: Previews::Thumbnails,
     }
   }
 }
@@ -105,6 +112,9 @@ pub struct Config {
   /// What draws the previews while the overview opens and closes; only
   /// differs from `previews` when that is `Capture`.
   pub open_close_previews: Previews,
+  /// What draws windows that change on most refreshes; only differs from
+  /// `previews` when that is `Capture`.
+  pub fast_previews: Previews,
 }
 
 impl TryFrom<RawConfig> for Config {
@@ -118,6 +128,7 @@ impl TryFrom<RawConfig> for Config {
       animations: raw.animations,
       previews: raw.previews,
       open_close_previews: raw.open_close_previews,
+      fast_previews: raw.fast_previews,
     })
   }
 }
@@ -181,6 +192,18 @@ mod tests {
     }
     assert_eq!(
       open_close_previews(r#"open_close_previews = "capture""#),
+      Previews::Capture
+    );
+  }
+
+  #[test]
+  fn fast_windows_use_thumbnails_by_default() {
+    let fast_previews = |text| toml::from_str::<RawConfig>(text).unwrap().fast_previews;
+    for text in [DEFAULT_CONFIG, ""] {
+      assert_eq!(fast_previews(text), Previews::Thumbnails);
+    }
+    assert_eq!(
+      fast_previews(r#"fast_previews = "capture""#),
       Previews::Capture
     );
   }

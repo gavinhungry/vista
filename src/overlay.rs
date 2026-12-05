@@ -383,6 +383,9 @@ struct Overlay {
   /// What draws the previews while the overview opens and closes. With
   /// thumbnails, the captures are set aside for those animations.
   open_close_previews: Previews,
+  /// What draws windows that change on most refreshes. With thumbnails,
+  /// new captures are judged before they're shown; see `Capture::fast`.
+  fast_previews: Previews,
   /// On an animated fresh open, the live thumbnails carry the movement.
   /// Start WGC only once we commit the settled grid.
   defer_captures: bool,
@@ -533,6 +536,7 @@ pub fn create() -> Result<()> {
       capture_rx: None,
       capture_start: None,
       open_close_previews: Previews::default(),
+      fast_previews: Previews::default(),
       defer_captures: false,
       capture_began: None,
       captures_live: Cell::new(false),
@@ -1521,6 +1525,7 @@ pub fn show(config: &Config) {
   }
   with(|o| {
     o.open_close_previews = config.open_close_previews;
+    o.fast_previews = config.fast_previews;
     o.defer_captures = config.open_close_previews == Previews::Thumbnails
       && animate
       && config.previews == Previews::Capture;
@@ -1682,7 +1687,12 @@ fn attach_capture(
       return Err(started);
     }
   };
-  *o.slots[index].capture.borrow_mut() = Some(capture::Capture::new(started, visual, image));
+  *o.slots[index].capture.borrow_mut() = Some(capture::Capture::new(
+    started,
+    visual,
+    image,
+    o.fast_previews == Previews::Thumbnails,
+  ));
   Ok(())
 }
 
