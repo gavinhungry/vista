@@ -872,6 +872,12 @@ fn apply(o: &Overlay, openness: f32) {
       }
     }
     let _ = scene.gfx.dcomp.Commit();
+    let committed = timing::now();
+    for slot in &o.slots {
+      if let Some(capture) = slot.capture.borrow_mut().as_mut() {
+        capture.committed(committed);
+      }
+    }
     if waiting && !o.handover_pending.replace(true) {
       let blend = if o.animate {
         capture::BLEND
@@ -1657,6 +1663,13 @@ fn apply_capture_update(o: &Overlay) {
   }
 }
 
+/// Logs a capture's frame timing once its session ends.
+fn log_capture_timing(window: &WindowInfo, capture: Option<&capture::Capture>) {
+  if let Some(summary) = capture.and_then(|c| c.timing_summary()) {
+    log!("capture timing of {}: {summary}", window.label());
+  }
+}
+
 fn on_capture_frames() {
   capture::frames_handled();
   with(|o| apply_capture_update(o));
@@ -2030,6 +2043,7 @@ fn finish_close() {
     )
   });
   for slot in &slots {
+    log_capture_timing(&slot.window, slot.capture.borrow().as_ref());
     if let Some(hook) = slot.watch {
       unsafe {
         let _ = UnhookWinEvent(hook);
@@ -2648,6 +2662,7 @@ fn remove_slot(o: &mut Overlay, index: usize) {
   if let Some(scene) = &o.scene {
     corners::remove(&scene.top, &mut slot.caps.borrow_mut());
     if let Some(capture) = slot.capture.take() {
+      log_capture_timing(&slot.window, Some(&capture));
       unsafe {
         let _ = scene.top.RemoveVisual(&capture.visual);
       }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
   Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureAccess,
   GraphicsCaptureAccessKind, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -46,6 +46,7 @@ use windows_numerics::Matrix3x2;
 
 use crate::gfx::{self, Gfx};
 use crate::log;
+use crate::timing;
 
 /// Frame buffers per capture. One is kept to redraw at a new size (e.g.
 /// during the hover zoom) without waiting for the window to change, so a
@@ -204,6 +205,10 @@ impl Started {
     let session = pool.CreateCaptureSession(&item)?;
     session.SetIsBorderRequired(false)?;
     let _ = session.SetIsCursorCaptureEnabled(false);
+    // By default frames come at most about every 16.7ms, so on a faster
+    // display a 60fps video loses frames (every third refresh at 144Hz).
+    // Allow one per refresh, on Windows versions that support it.
+    let _ = session.SetMinUpdateInterval(TimeSpan { duration: 10_000 });
     session.StartCapture()?;
     Ok(Started {
       device: device.clone(),
@@ -219,6 +224,160 @@ impl Drop for Started {
     let _ = self.session.Close();
     let _ = self.pool.Close();
   }
+}
+
+/// Whether frame timing is collected, for the log.
+const LOGGING: bool = cfg!(feature = "log");
+
+/// Durations in seconds, counted in fixed buckets from `Histogram::LOW`, so
+/// a long session takes no more memory than a short one. Values outside the
+/// range count in the end buckets; the maximum is kept exactly.
+#[derive(Default)]
+struct Histogram {
+  buckets: Vec<u32>,
+  count: u32,
+  max: f32,
+}
+
+impl Histogram {
+  /// Times measured from a frame's timestamp can be negative.
+  const LOW: f32 = -0.020;
+  const WIDTH: f32 = 0.000_25;
+  const BUCKETS: usize = 400;
+
+  fn add(&mut self, v: f32) {
+    if self.buckets.is_empty() {
+      self.buckets = vec![0; Self::BUCKETS];
+      self.max = v;
+    }
+    let i = ((v - Self::LOW) / Self::WIDTH).floor();
+    self.buckets[i.clamp(0.0, (Self::BUCKETS - 1) as f32) as usize] += 1;
+    self.count += 1;
+    self.max = self.max.max(v);
+  }
+
+  /// The middle of the bucket holding quantile `q`, or the maximum if less.
+  fn quantile(&self, q: f32) -> f32 {
+    let rank = ((self.count - 1) as f32 * q).round() as u32;
+    let mut seen = 0;
+    for (i, &n) in self.buckets.iter().enumerate() {
+      seen += n;
+      if seen > rank {
+        return (Self::LOW + (i as f32 + 0.5) * Self::WIDTH).min(self.max);
+      }
+    }
+    self.max
+  }
+
+  /// Median, 95th percentile and maximum, in milliseconds.
+  fn summary(&self) -> String {
+    if self.count == 0 {
+      return "-".to_string();
+    }
+    let ms = |v: f32| v * 1000.0;
+    format!(
+      "{:.1}/{:.1}/{:.1}",
+      ms(self.quantile(0.5)),
+      ms(self.quantile(0.95)),
+      ms(self.max)
+    )
+  }
+}
+
+/// A capture's frame timing over an overview session, to diagnose uneven
+/// playback; collected only when logging. Times are `timing::now()`
+/// seconds. A frame's timestamp is on the same clock, but is the refresh it
+/// was composed for, about one refresh after it's delivered, so times
+/// measured from it can be negative.
+#[derive(Default)]
+struct FrameStats {
+  /// The display's refresh period, read when the first frame arrives.
+  period: Option<f64>,
+  first_frame: Option<f64>,
+  last_frame: Option<f64>,
+  /// Frames the pool delivered, drawn or not.
+  delivered: u32,
+  /// Between consecutive frames the pool delivered.
+  gaps: Histogram,
+  /// Gaps of four refreshes or more: longer than a frame rate of at least
+  /// a third of the refresh rate ever needs, so a frame came late or not
+  /// at all. A window that stops changing counts too.
+  long_gaps: u32,
+  /// Frames taken from the pool but replaced by a newer one undrawn.
+  discarded: u32,
+  /// From a frame's timestamp to the start of drawing it.
+  waits: Histogram,
+  /// Drawing it.
+  draws: Histogram,
+  /// From its timestamp to the commit that shows it.
+  totals: Histogram,
+  /// Commits more than a refresh after the frame's timestamp, which surely
+  /// missed the next composition.
+  late: u32,
+  /// The frame drawn but not yet committed: its timestamp, and when
+  /// drawing it started and ended.
+  pending: Option<(f64, f64, f64)>,
+}
+
+impl FrameStats {
+  fn delivered(&mut self, t: f64) {
+    self.delivered += 1;
+    let period = *self
+      .period
+      .get_or_insert_with(|| timing::current().map_or(0.0, |t| t.period));
+    if let Some(prev) = self.last_frame {
+      self.gaps.add((t - prev) as f32);
+      if period > 0.0 && t - prev > 3.5 * period {
+        self.long_gaps += 1;
+      }
+    }
+    self.first_frame.get_or_insert(t);
+    self.last_frame = Some(t);
+  }
+
+  fn committed(&mut self, now: f64) {
+    if let Some((captured, start, end)) = self.pending.take() {
+      self.waits.add((start - captured) as f32);
+      self.draws.add((end - start) as f32);
+      self.totals.add((now - captured) as f32);
+      if self.period.is_some_and(|p| p > 0.0 && now - captured > p) {
+        self.late += 1;
+      }
+    }
+  }
+
+  fn summary(&self) -> Option<String> {
+    let (first, last) = (self.first_frame?, self.last_frame?);
+    let span = last - first;
+    let fps = if span > 0.0 {
+      (self.delivered - 1) as f64 / span
+    } else {
+      0.0
+    };
+    let period = self.period.unwrap_or(0.0) * 1000.0;
+    Some(format!(
+      "{} frames delivered over {span:.2}s ({fps:.1} fps), {} drawn, {} discarded; \
+       ms median/p95/max: gap {} ({} of 4+ refreshes of {period:.2}ms), \
+       wait {}, draw {}, to commit {} ({} over a refresh)",
+      self.delivered,
+      self.draws.count,
+      self.discarded,
+      self.gaps.summary(),
+      self.long_gaps,
+      self.waits.summary(),
+      self.draws.summary(),
+      self.totals.summary(),
+      self.late,
+    ))
+  }
+}
+
+/// A frame's timestamp, in `timing::now()` seconds; see `FrameStats`.
+fn captured_at(frame: &Direct3D11CaptureFrame) -> Option<f64> {
+  frame
+    .SystemRelativeTime()
+    .ok()
+    .map(|t| t.duration as f64 / 1e7)
 }
 
 /// A window's capture and the visual it's drawn into.
@@ -239,6 +398,7 @@ pub struct Capture {
   blend_duration: Duration,
   /// When it began giving way to its thumbnail for an animation.
   set_aside_since: Option<Instant>,
+  stats: FrameStats,
 }
 
 impl Capture {
@@ -258,6 +418,7 @@ impl Capture {
       shown_since: None,
       blend_duration: Duration::ZERO,
       set_aside_since: None,
+      stats: FrameStats::default(),
     }
   }
 
@@ -318,6 +479,14 @@ impl Capture {
   pub fn draw(&mut self, gfx: &Gfx, size: (i32, i32), radius: f32, allowance: f32) -> Result<bool> {
     let mut fresh = false;
     while let Ok(frame) = self.started.pool.TryGetNextFrame() {
+      if LOGGING {
+        if let Some(t) = captured_at(&frame) {
+          self.stats.delivered(t);
+        }
+        if fresh {
+          self.stats.discarded += 1;
+        }
+      }
       self.last = Some(frame);
       fresh = true;
     }
@@ -328,6 +497,7 @@ impl Capture {
     if (!fresh && !resized) || size.0 <= 0 || size.1 <= 0 {
       return Ok(false);
     }
+    let draw_start = timing::now();
     let content = frame.ContentSize()?;
     // Keep the last good surface attached until its resized replacement
     // contains a frame. DXGI access or drawing can fail during a resize.
@@ -393,6 +563,12 @@ impl Capture {
       }
       Ok(())
     })?;
+    if LOGGING
+      && fresh
+      && let Some(captured) = captured_at(frame)
+    {
+      self.stats.pending = Some((captured, draw_start, timing::now()));
+    }
     if let Some(surface) = replacement {
       unsafe { self.image.SetContent(&surface)? };
       self.surface = Some(surface);
@@ -410,6 +586,18 @@ impl Capture {
       self.started.size = content;
     }
     Ok(true)
+  }
+
+  /// Records that what was drawn has been committed, at `now`.
+  pub fn committed(&mut self, now: f64) {
+    if LOGGING {
+      self.stats.committed(now);
+    }
+  }
+
+  /// The frame timing over the session, if logging and any frames came.
+  pub fn timing_summary(&self) -> Option<String> {
+    self.stats.summary()
   }
 
   /// Approximate GPU memory held: the frame buffers and the drawn copy.
