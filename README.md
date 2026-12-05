@@ -49,14 +49,14 @@ Configuration
 `%APPDATA%\Vista\config.toml`, created on first run. Restart vista to apply
 changes.
 
-| Option              | Default         | Description                                            |
-| ------------------- | --------------- | ------------------------------------------------------ |
-| `hotkey`            | `"win+shift+o"` | Global hotkey (see below)                              |
-| `include_minimized` | `true`          | Show minimized windows                                 |
-| `show_taskbar`      | `false`         | Leave the taskbar visible while the overview is open   |
-| `animations`        | `"system"`      | `"system"` follows Windows' setting, or `"on"`/`"off"` |
-| `previews`          | `"capture"`     | `"capture"` or `"thumbnails"` (see below)              |
-| `defer_captures`    | `true`          | Delay captures until opening ends (`"capture"` only)   |
+| Option                | Default         | Description                                            |
+| --------------------- | --------------- | ------------------------------------------------------ |
+| `hotkey`              | `"win+shift+o"` | Global hotkey (see below)                              |
+| `include_minimized`   | `true`          | Show minimized windows                                 |
+| `show_taskbar`        | `false`         | Leave the taskbar visible while the overview is open   |
+| `animations`          | `"system"`      | `"system"` follows Windows' setting, or `"on"`/`"off"` |
+| `previews`            | `"capture"`     | `"capture"` or `"thumbnails"` (see below)              |
+| `open_close_previews` | `"thumbnails"`  | `"thumbnails"` or `"capture"` (see below)              |
 
 Hotkeys are modifiers (`win`, `shift`, `ctrl`, `alt`) joined with `+` to a key,
 e.g. `"ctrl+alt+space"`. Keys can be letters, digits, `F1`-`F24`, or names like
@@ -67,11 +67,12 @@ With `previews = "capture"`, vista captures each window and scales it itself,
 which is sharper than Windows' own thumbnails. It uses roughly 10-15 MB of GPU
 memory per window while the overview is open. By default, the opening animation
 uses live Windows thumbnails and captures start when the grid settles. Set
-`defer_captures = false` to start captures immediately. `"thumbnails"` keeps
-using those thumbnails: lighter, but softer when windows are scaled down. Capture
-falls back to thumbnails for any window it can't capture, or entirely if
-"Screenshot borders" access for vista is turned off in Windows' privacy
-settings.
+`open_close_previews = "capture"` to start captures immediately. The option only
+matters when the overview animates open: with `animations` on, by Windows'
+setting (`"system"`) or with `"on"`. `previews = "thumbnails"` keeps using those
+thumbnails: lighter, but softer when windows are scaled down. Capture falls back
+to thumbnails for any window it can't capture, or entirely if "Screenshot
+borders" access for vista is turned off in Windows' privacy settings.
 
 Development
 -----------

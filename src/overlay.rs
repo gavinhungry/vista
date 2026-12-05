@@ -1465,7 +1465,9 @@ pub fn show(config: &Config) {
     let _ = SetFocus(Some(hwnd));
   }
   with(|o| {
-    o.defer_captures = config.defer_captures && animate && config.previews == Previews::Capture;
+    o.defer_captures = config.open_close_previews == Previews::Thumbnails
+      && animate
+      && config.previews == Previews::Capture;
     if !o.defer_captures {
       start_captures(o);
     }

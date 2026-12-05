@@ -23,8 +23,11 @@ animations = "system"
 # Use "capture" for sharper previews or "thumbnails" to use less GPU memory.
 previews = "capture"
 
-# Start captures after the opening animation. Only applies to previews = "capture".
-defer_captures = true
+# Use "thumbnails" while the overview opens, which is smoother, or "capture"
+# to start captures at once. Only applies when previews = "capture"
+# and animations are on (Windows' setting with "system", or "on"), since the
+# overview doesn't animate open otherwise.
+open_close_previews = "thumbnails"
 "#;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -78,7 +81,7 @@ struct RawConfig {
   show_taskbar: bool,
   animations: Animations,
   previews: Previews,
-  defer_captures: bool,
+  open_close_previews: Previews,
 }
 
 impl Default for RawConfig {
@@ -89,7 +92,7 @@ impl Default for RawConfig {
       show_taskbar: false,
       animations: Animations::System,
       previews: Previews::Capture,
-      defer_captures: true,
+      open_close_previews: Previews::Thumbnails,
     }
   }
 }
@@ -101,7 +104,9 @@ pub struct Config {
   pub show_taskbar: bool,
   pub animations: Animations,
   pub previews: Previews,
-  pub defer_captures: bool,
+  /// What draws the previews while the overview animates open; only
+  /// differs from `previews` when that is `Capture`.
+  pub open_close_previews: Previews,
 }
 
 impl TryFrom<RawConfig> for Config {
@@ -114,7 +119,7 @@ impl TryFrom<RawConfig> for Config {
       show_taskbar: raw.show_taskbar,
       animations: raw.animations,
       previews: raw.previews,
-      defer_captures: raw.defer_captures,
+      open_close_previews: raw.open_close_previews,
     })
   }
 }
@@ -167,14 +172,18 @@ mod tests {
   }
 
   #[test]
-  fn capture_deferral_is_opt_out() {
-    for text in [DEFAULT_CONFIG, ""] {
-      assert!(toml::from_str::<RawConfig>(text).unwrap().defer_captures);
-    }
-    assert!(
-      !toml::from_str::<RawConfig>("defer_captures = false")
+  fn opening_and_closing_use_thumbnails_by_default() {
+    let open_close_previews = |text| {
+      toml::from_str::<RawConfig>(text)
         .unwrap()
-        .defer_captures
+        .open_close_previews
+    };
+    for text in [DEFAULT_CONFIG, ""] {
+      assert_eq!(open_close_previews(text), Previews::Thumbnails);
+    }
+    assert_eq!(
+      open_close_previews(r#"open_close_previews = "capture""#),
+      Previews::Capture
     );
   }
 

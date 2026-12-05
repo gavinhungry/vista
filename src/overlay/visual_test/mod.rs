@@ -342,7 +342,7 @@ fn overview() {
   );
 
   let immediate = Config {
-    defer_captures: false,
+    open_close_previews: Previews::Capture,
     ..config(mode)
   };
   show(&immediate);
