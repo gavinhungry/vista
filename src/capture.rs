@@ -69,7 +69,7 @@ const JUDGE_REFRESHES: f64 = 8.0;
 /// paths, so hiding a thumbnail in the same update as showing its capture
 /// can leave a frame with neither: a flash.
 pub const HANDOVER: Duration = Duration::from_millis(100);
-pub const BLEND: Duration = Duration::from_millis(140);
+pub const BLEND: Duration = Duration::from_millis(100);
 /// The other way round: how long a capture stays over its thumbnail once
 /// that is shown again to carry an animation, for the same reason. It's
 /// short because the capture is only stretched meanwhile, not redrawn.
