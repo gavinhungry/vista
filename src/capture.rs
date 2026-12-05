@@ -8,6 +8,7 @@
 //! otherwise delay the overview opening) and handed to the UI thread with a
 //! posted message. New frames are announced the same way.
 
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -54,6 +55,15 @@ use crate::timing;
 /// is dropped whenever the previous one is collected more than a refresh
 /// late.
 const BUFFERS: i32 = 3;
+/// How far back `Capture::collect` counts frames to tell a fast window.
+const RATE_WINDOW: f64 = 0.5;
+/// The share of refreshes a window must change on to count as fast, and
+/// below which it stops counting; apart, so it doesn't flip at the edge.
+const FAST_SHARE: f64 = 0.6;
+const SLOW_SHARE: f64 = 0.4;
+/// Refreshes a new capture is watched for before it's shown, so a fast
+/// window can be told first; also the shortest span `collect` judges over.
+const JUDGE_REFRESHES: f64 = 8.0;
 /// How long captures show over their thumbnails before the thumbnails are
 /// hidden. Thumbnails and vista's own content reach the screen by different
 /// paths, so hiding a thumbnail in the same update as showing its capture
@@ -415,6 +425,19 @@ pub struct Capture {
   blend_duration: Duration,
   /// When it began giving way to its thumbnail for an animation.
   set_aside_since: Option<Instant>,
+  /// A frame collected but not yet drawn.
+  undrawn: bool,
+  /// When recent frames were collected, to tell a window that changes on
+  /// most refreshes; see `fast`.
+  recent: VecDeque<f64>,
+  /// The display's refresh period, read when the first frame arrives.
+  period: Option<f64>,
+  /// When the first frame was collected.
+  first_collected: Option<f64>,
+  fast: bool,
+  /// Whether it has been watched long enough to tell if it's fast; until
+  /// then it isn't shown, so a fast window never flashes its capture.
+  judged: bool,
   stats: FrameStats,
 }
 
@@ -435,13 +458,20 @@ impl Capture {
       shown_since: None,
       blend_duration: Duration::ZERO,
       set_aside_since: None,
+      undrawn: false,
+      recent: VecDeque::new(),
+      period: None,
+      first_collected: None,
+      fast: false,
+      judged: false,
       stats: FrameStats::default(),
     }
   }
 
-  /// Whether a frame has been drawn yet; until then, show the thumbnail.
+  /// Whether a frame has been drawn and the window judged not fast, or
+  /// fast; until then, show the thumbnail.
   pub fn ready(&self) -> bool {
-    self.surface.is_some()
+    self.judged && (self.fast || self.surface.is_some())
   }
 
   pub fn set_showing(&mut self, gfx: &Gfx, show: bool, animate: bool) -> Result<()> {
@@ -493,28 +523,86 @@ impl Capture {
   /// never stretched), clipped to rounded corners of `radius` plus
   /// `allowance`, to keep the window's border. Redraws the last frame if
   /// only the size changed. Returns whether it drew.
-  pub fn draw(&mut self, gfx: &Gfx, size: (i32, i32), radius: f32, allowance: f32) -> Result<bool> {
-    let mut fresh = false;
-    let collected = if LOGGING { timing::now() } else { 0.0 };
+  /// Takes the newest frame from the pool, to draw now or later. Returns
+  /// whether the window has just become fast or stopped being fast.
+  pub fn collect(&mut self) -> Option<bool> {
+    let now = timing::now();
+    let drawing = !self.fast;
     while let Ok(frame) = self.started.pool.TryGetNextFrame() {
       if LOGGING {
         if let Some(t) = captured_at(&frame) {
-          self.stats.delivered(t, collected);
+          self.stats.delivered(t, now);
         }
-        if fresh {
+        if self.undrawn && drawing {
           self.stats.discarded += 1;
         }
       }
+      self.recent.push_back(now);
       self.last = Some(frame);
-      fresh = true;
+      self.undrawn = true;
     }
+    while self.recent.front().is_some_and(|&t| now - t > RATE_WINDOW) {
+      self.recent.pop_front();
+    }
+    let period = *self
+      .period
+      .get_or_insert_with(|| timing::current().map_or(0.0, |t| t.period));
+    if period <= 0.0 {
+      self.judged = true;
+      return None;
+    }
+    // Judge a new capture over the time it has had, so a fast window
+    // switches to its thumbnail before its capture is ever shown.
+    let first = *self.first_collected.get_or_insert(now);
+    if self.last.is_some() && now - first >= JUDGE_REFRESHES * period {
+      self.judged = true;
+    }
+    let span = (now - first).clamp(JUDGE_REFRESHES * period, RATE_WINDOW);
+    let share = self.recent.len() as f64 * period / span;
+    let fast = if self.fast {
+      share > SLOW_SHARE
+    } else {
+      share > FAST_SHARE
+    };
+    if fast {
+      self.judged = true;
+    }
+    (fast != self.fast).then(|| {
+      self.fast = fast;
+      fast
+    })
+  }
+
+  /// How long until the capture can be judged, if it hasn't been yet; see
+  /// `judged`. `collect` must be called again then.
+  pub fn judging_left(&self) -> Option<Duration> {
+    if self.judged {
+      return None;
+    }
+    let first = self.first_collected?;
+    let end = first + JUDGE_REFRESHES * self.period.unwrap_or(0.0);
+    Some(Duration::from_secs_f64((end - timing::now()).max(0.0)))
+  }
+
+  /// Whether the window changes on most refreshes, as while playing a fast
+  /// video. Each update to a capture makes the commit after it wait for
+  /// the compositor's next pass, so updating every refresh shows frames
+  /// one or two refreshes late, unevenly: judder. Such a window shows its
+  /// thumbnail instead, which the compositor updates itself.
+  pub fn fast(&self) -> bool {
+    self.fast
+  }
+
+  pub fn draw(&mut self, gfx: &Gfx, size: (i32, i32), radius: f32, allowance: f32) -> Result<bool> {
     let Some(frame) = &self.last else {
       return Ok(false);
     };
+    let fresh = self.undrawn;
     let resized = size != self.drawn || (radius - self.drawn_radius).abs() > 0.01;
     if (!fresh && !resized) || size.0 <= 0 || size.1 <= 0 {
       return Ok(false);
     }
+    self.undrawn = false;
     let draw_start = timing::now();
     let content = frame.ContentSize()?;
     // Keep the last good surface attached until its resized replacement

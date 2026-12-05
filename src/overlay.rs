@@ -107,6 +107,9 @@ const CAPTURE_WAIT: Duration = Duration::from_secs(1);
 /// they've had a moment to size and title themselves.
 const NEW_WINDOWS_TIMER: usize = 3;
 const NEW_WINDOW_DELAY: Duration = Duration::from_millis(100);
+/// Fires once a new capture has been watched long enough to tell whether
+/// it's fast, for a window that sends no more frames to check it on.
+const JUDGE_TIMER: usize = 5;
 
 #[derive(Debug, Clone, Copy)]
 struct RectF {
@@ -836,7 +839,9 @@ fn apply(o: &Overlay, openness: f32) {
           let opacity = shown.max(1.0 - openness);
           // A showing capture covers the thumbnail, which (with its corner
           // caps) is hidden once captures have shown for `HANDOVER`.
-          newly_ready |= place_capture(scene, slot, r, opacity, show_capture, o.animate, set_aside);
+          let (ready_now, fast) =
+            place_capture(scene, slot, r, opacity, show_capture, o.animate, set_aside);
+          newly_ready |= ready_now;
           // Each capture also needs to have shown for a moment itself, for
           // windows that appear after the rest have switched over.
           let complete = slot
@@ -844,9 +849,9 @@ fn apply(o: &Overlay, openness: f32) {
             .borrow()
             .as_ref()
             .is_some_and(|c| c.handed_over());
-          waiting |= !set_aside && show_capture && opacity > 0.0 && !complete;
-          let hide_thumbnail =
-            !set_aside && show_capture && landing.as_ref().is_none_or(|safe| safe[i]) && complete;
+          let live = !set_aside && !fast && show_capture;
+          waiting |= live && opacity > 0.0 && !complete;
+          let hide_thumbnail = live && landing.as_ref().is_none_or(|safe| safe[i]) && complete;
           if let Some(layer) = o.stack.moving(slot.window.hwnd) {
             let screen = Rect::from(r.to_rect()).offset(o.origin.left, o.origin.top);
             layer.place(screen, o.origin, if hide_thumbnail { 0.0 } else { opacity });
@@ -888,6 +893,14 @@ fn apply(o: &Overlay, openness: f32) {
       let ms = (blend + capture::HANDOVER).as_millis() as u32 + 10;
       SetTimer(Some(o.hwnd), HANDOVER_TIMER, ms, None);
     }
+    let judging = o
+      .slots
+      .iter()
+      .filter_map(|s| s.capture.borrow().as_ref().and_then(|c| c.judging_left()))
+      .min();
+    if let Some(left) = judging {
+      SetTimer(Some(o.hwnd), JUDGE_TIMER, left.as_millis() as u32 + 1, None);
+    }
   }
   // Captures may have just drawn their first frames; if that completes the
   // set, switch over now rather than waiting for the next update, which a
@@ -904,7 +917,9 @@ fn apply(o: &Overlay, openness: f32) {
 ///
 /// While `set_aside` for an animation carried by the thumbnails, it isn't
 /// drawn at all, which would cost that animation frames: one still showing
-/// is stretched over its thumbnail for a moment, then hidden.
+/// is stretched over its thumbnail for a moment, then hidden. The same goes
+/// for a window that's `fast`. Returns whether the capture has just become
+/// ready, and whether it's fast.
 fn place_capture(
   scene: &Scene,
   slot: &Slot,
@@ -913,15 +928,29 @@ fn place_capture(
   show: bool,
   animate: bool,
   set_aside: bool,
-) -> bool {
+) -> (bool, bool) {
   let mut capture = slot.capture.borrow_mut();
   let Some(capture) = capture.as_mut() else {
-    return false;
+    return (false, false);
   };
   let ready = capture.ready();
+  if let Some(fast) = capture.collect() {
+    if fast {
+      log!(
+        "{} changes on most refreshes; showing its thumbnail",
+        slot.window.label()
+      );
+    } else {
+      log!(
+        "{} has slowed down; showing its capture",
+        slot.window.label()
+      );
+    }
+  }
+  let fast = capture.fast();
   let size = (r.width.round() as i32, r.height.round() as i32);
   let scale = r.width / slot.window.rect.width().max(1) as f32;
-  let show = if set_aside {
+  let show = if set_aside || fast {
     show && capture.set_aside()
   } else {
     capture.resume();
@@ -954,7 +983,7 @@ fn place_capture(
       let _ = capture.set_showing(&scene.gfx, false, animate);
     }
   }
-  !ready && capture.ready()
+  (!ready && capture.ready(), fast)
 }
 
 /// Whether ready captures may start blending over their thumbnails.
@@ -1027,13 +1056,14 @@ fn captures_showing(
         .iter()
         .any(|(a, index)| index.is_none_or(|upper| upper < i) && a.intersects(&r));
     // While the upper capture blends, its DWM thumbnail must still be
-    // directly underneath it, not covered by a lower window's capture.
+    // directly underneath it, not covered by a lower window's capture. A
+    // fast window shows its thumbnail, which nothing below may cover.
     let covers = show[i]
       && slot
         .capture
         .borrow()
         .as_ref()
-        .is_some_and(|c| c.handed_over());
+        .is_some_and(|c| c.handed_over() && !c.fast());
     above.push((r, covers.then_some(i)));
   }
   show
@@ -1676,6 +1706,16 @@ fn on_capture_frames() {
   with(|o| apply_capture_update(o));
 }
 
+/// A new capture has been watched long enough to judge.
+fn on_judge() {
+  with(|o| {
+    unsafe {
+      let _ = KillTimer(Some(o.hwnd), JUDGE_TIMER);
+    }
+    apply_capture_update(o);
+  });
+}
+
 /// Captures have shown long enough over their thumbnails to hide those.
 fn on_handover() {
   with(|o| {
@@ -2054,6 +2094,7 @@ fn finish_close() {
   unsafe {
     let _ = KillTimer(Some(hwnd), CARET_TIMER);
     let _ = KillTimer(Some(hwnd), HANDOVER_TIMER);
+    let _ = KillTimer(Some(hwnd), JUDGE_TIMER);
     let _ = KillTimer(Some(hwnd), NEW_WINDOWS_TIMER);
     // Reveal the desktop underneath the aligned previews first. Removing
     // the previews while the base is still visible exposes plain wallpaper.
@@ -2810,6 +2851,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
     WM_CAPTURE_FRAMES => {
       on_capture_frames();
+      LRESULT(0)
+    }
+    WM_TIMER if wparam.0 == JUDGE_TIMER => {
+      on_judge();
       LRESULT(0)
     }
     WM_TIMER if wparam.0 == HANDOVER_TIMER => {

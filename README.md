@@ -74,7 +74,9 @@ animates open and closed: with `animations` on, by Windows' setting
 captures either way. `previews = "thumbnails"` keeps using the thumbnails:
 lighter, but softer when windows are scaled down. Capture falls back to
 thumbnails for any window it can't capture, or entirely if "Screenshot borders"
-access for vista is turned off in Windows' privacy settings.
+access for vista is turned off in Windows' privacy settings. It also shows the
+thumbnail for a window that changes on most of the display's refreshes, such as
+one playing high frame rate video, which a capture can't show smoothly.
 
 Development
 -----------
