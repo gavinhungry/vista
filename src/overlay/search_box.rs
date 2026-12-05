@@ -235,9 +235,12 @@ fn draw_search_box(
     dc.GetTransform(&mut base);
     dc.SetTransform(&(Matrix3x2::translation(sb.margin, sb.margin) * base));
 
-    // A little lighter (or in light mode, whiter) when hovered.
+    // A little lighter (or in light mode, whiter) when hovered. Focused, as
+    // in WinUI's TextBox, it goes denser instead, and that wins over hover.
     let c = &sb.colors;
-    let fill = if hover == SearchHit::Outside {
+    let fill = if focused {
+      c.fill_focus
+    } else if hover == SearchHit::Outside {
       c.fill
     } else {
       c.fill_hover
@@ -646,6 +649,7 @@ fn light_theme() -> bool {
 struct SearchColors {
   fill: D2D1_COLOR_F,
   fill_hover: D2D1_COLOR_F,
+  fill_focus: D2D1_COLOR_F,
   text: D2D1_COLOR_F,
   caret: D2D1_COLOR_F,
   /// The search glyph and clear button.
@@ -667,6 +671,7 @@ impl SearchColors {
       SearchColors {
         fill: white(0.7),
         fill_hover: white(0.85),
+        fill_focus: white(1.0),
         text: black(0.9),
         caret: black(0.75),
         icon: black(0.6),
@@ -682,6 +687,7 @@ impl SearchColors {
         // dark mode acrylic.
         fill: gfx::color(28, 28, 32, 0.6),
         fill_hover: gfx::color(44, 44, 50, 0.6),
+        fill_focus: gfx::color(20, 20, 24, 0.8),
         text: white(0.95),
         caret: white(0.75),
         icon: white(0.6),
