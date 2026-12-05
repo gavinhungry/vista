@@ -871,11 +871,12 @@ fn apply(o: &Overlay, openness: f32) {
         Content::None => {}
       }
     }
+    let commit_start = timing::now();
     let _ = scene.gfx.dcomp.Commit();
     let committed = timing::now();
     for slot in &o.slots {
       if let Some(capture) = slot.capture.borrow_mut().as_mut() {
-        capture.committed(committed);
+        capture.committed(committed, committed - commit_start);
       }
     }
     if waiting && !o.handover_pending.replace(true) {

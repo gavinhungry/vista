@@ -49,9 +49,11 @@ use crate::log;
 use crate::timing;
 
 /// Frame buffers per capture. One is kept to redraw at a new size (e.g.
-/// during the hover zoom) without waiting for the window to change, so a
-/// second is needed for new frames to arrive.
-const BUFFERS: i32 = 2;
+/// during the hover zoom) without waiting for the window to change, so the
+/// others are for new frames to arrive in. With only one of those, a frame
+/// is dropped whenever the previous one is collected more than a refresh
+/// late.
+const BUFFERS: i32 = 3;
 /// How long captures show over their thumbnails before the thumbnails are
 /// hidden. Thumbnails and vista's own content reach the screen by different
 /// paths, so hiding a thumbnail in the same update as showing its capture
@@ -305,11 +307,17 @@ struct FrameStats {
   long_gaps: u32,
   /// Frames taken from the pool but replaced by a newer one undrawn.
   discarded: u32,
+  /// Frames taken from the pool after their timestamp, about a refresh
+  /// after they were delivered: by then the next frame may have found no
+  /// free buffer, and been dropped.
+  collected_late: u32,
   /// From a frame's timestamp to the start of drawing it.
   waits: Histogram,
   /// Drawing it.
   draws: Histogram,
-  /// From its timestamp to the commit that shows it.
+  /// The `Commit` call that shows it.
+  commits: Histogram,
+  /// From its timestamp to the end of that commit.
   totals: Histogram,
   /// Commits more than a refresh after the frame's timestamp, which surely
   /// missed the next composition.
@@ -320,8 +328,12 @@ struct FrameStats {
 }
 
 impl FrameStats {
-  fn delivered(&mut self, t: f64) {
+  /// Records a frame with timestamp `t` taken from the pool at `now`.
+  fn delivered(&mut self, t: f64, now: f64) {
     self.delivered += 1;
+    if now > t {
+      self.collected_late += 1;
+    }
     let period = *self
       .period
       .get_or_insert_with(|| timing::current().map_or(0.0, |t| t.period));
@@ -335,10 +347,12 @@ impl FrameStats {
     self.last_frame = Some(t);
   }
 
-  fn committed(&mut self, now: f64) {
+  /// Records a commit that took `took` seconds and ended at `now`.
+  fn committed(&mut self, now: f64, took: f64) {
     if let Some((captured, start, end)) = self.pending.take() {
       self.waits.add((start - captured) as f32);
       self.draws.add((end - start) as f32);
+      self.commits.add(took as f32);
       self.totals.add((now - captured) as f32);
       if self.period.is_some_and(|p| p > 0.0 && now - captured > p) {
         self.late += 1;
@@ -356,16 +370,19 @@ impl FrameStats {
     };
     let period = self.period.unwrap_or(0.0) * 1000.0;
     Some(format!(
-      "{} frames delivered over {span:.2}s ({fps:.1} fps), {} drawn, {} discarded; \
-       ms median/p95/max: gap {} ({} of 4+ refreshes of {period:.2}ms), \
-       wait {}, draw {}, to commit {} ({} over a refresh)",
+      "{} frames delivered over {span:.2}s ({fps:.1} fps), {} collected late, \
+       {} drawn, {} discarded; ms median/p95/max: \
+       gap {} ({} of 4+ refreshes of {period:.2}ms), wait {}, draw {}, \
+       commit {}, to commit {} ({} over a refresh)",
       self.delivered,
+      self.collected_late,
       self.draws.count,
       self.discarded,
       self.gaps.summary(),
       self.long_gaps,
       self.waits.summary(),
       self.draws.summary(),
+      self.commits.summary(),
       self.totals.summary(),
       self.late,
     ))
@@ -478,10 +495,11 @@ impl Capture {
   /// only the size changed. Returns whether it drew.
   pub fn draw(&mut self, gfx: &Gfx, size: (i32, i32), radius: f32, allowance: f32) -> Result<bool> {
     let mut fresh = false;
+    let collected = if LOGGING { timing::now() } else { 0.0 };
     while let Ok(frame) = self.started.pool.TryGetNextFrame() {
       if LOGGING {
         if let Some(t) = captured_at(&frame) {
-          self.stats.delivered(t);
+          self.stats.delivered(t, collected);
         }
         if fresh {
           self.stats.discarded += 1;
@@ -588,10 +606,11 @@ impl Capture {
     Ok(true)
   }
 
-  /// Records that what was drawn has been committed, at `now`.
-  pub fn committed(&mut self, now: f64) {
+  /// Records that what was drawn has been committed by a `Commit` call that
+  /// took `took` seconds and ended at `now`.
+  pub fn committed(&mut self, now: f64, took: f64) {
     if LOGGING {
-      self.stats.committed(now);
+      self.stats.committed(now, took);
     }
   }
 
