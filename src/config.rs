@@ -20,13 +20,11 @@ show_taskbar = false
 # Follow Windows' animation setting, or override it with "on" or "off".
 animations = "system"
 
-# Use "capture" for sharper previews or "thumbnails" to use less GPU memory.
+# Use "thumbnails" for Windows' own previews, or "capture" for sharper ones.
 previews = "capture"
 
-# Use "thumbnails" while the overview opens and closes, which is smoother, or
-# "capture" to stay sharp throughout. Only applies when previews = "capture"
-# and animations are on (Windows' setting with "system", or "on"), since the
-# overview doesn't animate open or closed otherwise.
+# Use "thumbnails" for a smoother open and close, or "capture" to stay sharp.
+# Ignored unless previews = "capture" and animations are on.
 open_close_previews = "thumbnails"
 "#;
 

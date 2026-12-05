@@ -55,7 +55,7 @@ changes.
 | `include_minimized`   | `true`          | Show minimized windows                                 |
 | `show_taskbar`        | `false`         | Leave the taskbar visible while the overview is open   |
 | `animations`          | `"system"`      | `"system"` follows Windows' setting, or `"on"`/`"off"` |
-| `previews`            | `"capture"`     | `"capture"` or `"thumbnails"` (see below)              |
+| `previews`            | `"capture"`     | `"thumbnails"` or `"capture"` (see below)              |
 | `open_close_previews` | `"thumbnails"`  | `"thumbnails"` or `"capture"` (see below)              |
 
 Hotkeys are modifiers (`win`, `shift`, `ctrl`, `alt`) joined with `+` to a key,
@@ -64,8 +64,7 @@ e.g. `"ctrl+alt+space"`. Keys can be letters, digits, `F1`-`F24`, or names like
 required, except for `F13`-`F24`, which can be used on their own (`"F13"`).
 
 With `previews = "capture"`, vista captures each window and scales it itself,
-which is sharper than Windows' own thumbnails. It uses roughly 10-15 MB of GPU
-memory per window while the overview is open. By default, live Windows
+which is sharper than Windows' own thumbnails. By default, live Windows
 thumbnails carry the opening and closing animations, which is smoother: captures
 start when the grid settles, and give way to the thumbnails again as it closes.
 Set `open_close_previews = "capture"` to use captures throughout: sharper while
