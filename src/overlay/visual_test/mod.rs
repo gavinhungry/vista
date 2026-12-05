@@ -4,15 +4,18 @@ use super::*;
 use crate::config::Animations;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-  BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SRCCOPY, SelectObject,
+  BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel,
+  ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::HiDpi::{
   DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, VK_LWIN};
+use windows::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows::Win32::UI::WindowsAndMessaging::{
-  DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+  DispatchMessageW, FindWindowW, IsWindow, MSG, PM_REMOVE, PeekMessageW, SW_SHOW, TranslateMessage,
+  WM_KEYUP, WindowFromPoint,
 };
 
 fn config(previews: Previews) -> Config {
@@ -462,12 +465,8 @@ fn overview() {
 }
 
 fn taskbar_and_deactivation(mode: Previews, incoming: HWND) {
-  use windows::Win32::UI::Shell::SHQueryUserNotificationState;
-  use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOW, WindowFromPoint};
   let monitor = enumerate::primary_monitor();
-  let taskbar =
-    unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(w!("Shell_TrayWnd"), None) }
-      .unwrap();
+  let taskbar = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap();
   let mut bar = RECT::default();
   unsafe {
     GetWindowRect(taskbar, &mut bar).unwrap();
@@ -640,8 +639,6 @@ fn taskbar_and_deactivation(mode: Previews, incoming: HWND) {
 }
 
 fn shell_dismissals() {
-  use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_MENU, VK_TAB};
-  use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
   let chord = |keys: &[VIRTUAL_KEY]| {
     let key = |vk, flags| INPUT {
       r#type: INPUT_KEYBOARD,
@@ -708,7 +705,6 @@ fn shell_dismissals() {
 #[test]
 #[ignore = "requires RendererProbe --hosted-close"]
 fn hosted_close_recovery() {
-  use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
   let hwnd = HWND(
     std::env::var("VISTA_PROBE_OWNER")
       .unwrap()
@@ -753,7 +749,6 @@ fn hosted_close_recovery() {
       && !is_visible()
     {
       // Send Enter to the active dialog's default button, just like a user.
-      use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP};
       unsafe {
         PostMessageW(Some(dialog), WM_KEYDOWN, WPARAM(13), LPARAM(0)).unwrap();
         PostMessageW(Some(dialog), WM_KEYUP, WPARAM(13), LPARAM(0)).unwrap();
@@ -780,11 +775,7 @@ fn hosted_close_recovery() {
   assert!(recovered, "owner did not recover before test cleanup");
   assert_eq!(enumerate::frame_bounds(hwnd).unwrap(), frame);
   if behavior.ends_with("prompt") {
-    assert!(
-      prompt_answered
-        && !stayed_open
-        && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd).as_bool() }
-    );
+    assert!(prompt_answered && !stayed_open && unsafe { IsWindowEnabled(hwnd).as_bool() });
   } else if behavior != "exit" {
     assert!(stayed_open && selectable);
     assert_eq!(
@@ -817,7 +808,6 @@ fn calculator_close() {
   // its real client remains observable with any number of other app slots.
   let work = enumerate::primary_monitor().work;
   unsafe {
-    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOSIZE, SetWindowPos};
     SetWindowPos(
       hwnd,
       None,
@@ -890,7 +880,7 @@ fn calculator_close() {
   assert!(is_visible() && with(|o| !o.slots.iter().any(|s| s.window.hwnd == hwnd)));
   finish_close();
   assert!(
-    !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() },
+    !unsafe { IsWindow(Some(hwnd)).as_bool() },
     "Calculator was hidden but did not actually close"
   );
   assert_eq!(different, 0);
