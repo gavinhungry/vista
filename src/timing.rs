@@ -46,13 +46,29 @@ pub fn current() -> Option<Timing> {
   if period <= 0.0 {
     return None;
   }
-  let mut next = (info.qpcVBlank as f64) / freq + period;
-  let now = now();
-  while next < now {
-    next += period;
-  }
   Some(Timing {
-    next_vblank: next,
+    next_vblank: next_after(info.qpcVBlank as f64 / freq, now(), period),
     period,
   })
+}
+
+/// The first refresh at or after `now`, on the grid through `vblank`. DWM's
+/// refresh time can be one still to come, even a couple of refreshes ahead,
+/// so this steps from it in either direction.
+fn next_after(vblank: f64, now: f64, period: f64) -> f64 {
+  now + (vblank - now).rem_euclid(period)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn next_refresh_from_a_past_or_future_vblank() {
+    let period = 0.01;
+    for vblank in [0.973, 1.003, 1.023] {
+      let next = next_after(vblank, 1.0, period);
+      assert!((next - 1.003).abs() < 1e-9, "from {vblank}: {next}");
+    }
+  }
 }
