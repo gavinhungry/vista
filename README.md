@@ -5,6 +5,9 @@ GNOME-style Activities Overview for Windows 11. Press a hotkey and every
 window on your primary monitor slides into a zoomed-out grid over a blurred
 copy of your wallpaper.
 
+> Also ported to a Compiz plugin:
+[Vista for Compiz](https://github.com/gavinhungry/vista-for-compiz)
+
 Features
 --------
 
