@@ -100,8 +100,7 @@ pub fn load(hwnd: HWND, size: i32) -> Option<Rc<Icon>> {
   from_hicon(window_icon(hwnd), size).map(Rc::new)
 }
 
-// WM_GETICON waits on the app's UI thread. Only ask when the minimized
-// card actually needs the fallback.
+// Only wait for WM_GETICON when the card actually needs the fallback.
 fn window_icon(hwnd: HWND) -> HICON {
   unsafe {
     for kind in [ICON_BIG, ICON_SMALL2] {
@@ -210,7 +209,7 @@ fn read_bitmap(bitmap: HBITMAP, size: i32) -> Option<Icon> {
   Some(finish(size, pixels))
 }
 
-fn from_hicon(hicon: HICON, size: i32) -> Option<Icon> {
+pub fn from_hicon(hicon: HICON, size: i32) -> Option<Icon> {
   if hicon.is_invalid() {
     return None;
   }

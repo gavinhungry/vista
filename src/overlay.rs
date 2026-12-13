@@ -4,6 +4,7 @@
 //! below the UI, app thumbnails above the UI, and live captures above those.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -26,21 +27,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
   BeginDeferWindowPos, CHILDID_SELF, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DeferWindowPos,
-  EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-  EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW,
-  EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EndDeferWindowPos, GA_ROOT, GA_ROOTOWNER,
-  GWL_EXSTYLE, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-  GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST,
-  IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
-  MA_NOACTIVATEANDEAT, OBJID_WINDOW, PostMessageW, RegisterClassW, SET_WINDOW_POS_FLAGS,
-  SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-  SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-  SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetPropW, SetTimer, SetWindowPos, ShowWindow,
-  WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP,
-  WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-  WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-  WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-  WS_POPUP,
+  DeregisterShellHookWindow, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+  EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_PARENTCHANGE,
+  EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+  EndDeferWindowPos, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClientRect, GetCursorPos,
+  GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HICON, HSHELL_REDRAW,
+  HTCLIENT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND,
+  IDC_IBEAM, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MA_NOACTIVATEANDEAT,
+  OBJID_WINDOW, PostMessageW, RegisterClassW, RegisterShellHookWindow, RegisterWindowMessageW,
+  SET_WINDOW_POS_FLAGS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+  SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+  SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageCallbackW, SetCursor, SetForegroundWindow,
+  SetPropW, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
+  WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_GETICON,
+  WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+  WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+  WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result, w};
 use windows_numerics::Matrix4x4;
@@ -98,6 +100,7 @@ const WM_PENDING_EVENTS: u32 = WM_APP + 1;
 const WM_CAPTURES_STARTED: u32 = WM_APP + 2;
 const WM_CAPTURE_FRAMES: u32 = WM_APP + 3;
 const WM_DISMISS: u32 = WM_APP + 4;
+const WM_CARD_ICON: u32 = WM_APP + 5;
 /// Fires once captures have shown long enough to hide their thumbnails.
 const HANDOVER_TIMER: usize = 2;
 /// Longest captures wait for each other before switching over from
@@ -198,6 +201,10 @@ struct Card {
   face: IDCompositionVisual3,
   /// Width both were drawn at, to scale them to their current size.
   drawn_width: f32,
+  /// Even ID for asynchronous icon replies; the low bit identifies small/big.
+  id: usize,
+  icons: [Option<HICON>; 2],
+  changed_icon: Option<Rc<icon::Icon>>,
 }
 
 /// An ignored close mustn't turn an unrelated future popup into a Save prompt.
@@ -420,6 +427,8 @@ thread_local! {
   static OVERLAY: RefCell<Option<Overlay>> = const { RefCell::new(None) };
   /// The overlay window, readable while `OVERLAY` is borrowed.
   static OVERLAY_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+  static SHELL_MESSAGE: Cell<u32> = const { Cell::new(0) };
+  static NEXT_CARD_ID: Cell<usize> = const { Cell::new(0) };
   /// Window events that arrived while vista was busy; see `win_event`.
   static PENDING_EVENTS: RefCell<Vec<(HWINEVENTHOOK, u32, HWND)>> =
     const { RefCell::new(Vec::new()) };
@@ -526,6 +535,7 @@ pub fn create() -> Result<()> {
       None,
     )?;
     OVERLAY_HWND.set(hwnd);
+    SHELL_MESSAGE.set(RegisterWindowMessageW(w!("SHELLHOOK")));
     // Otherwise Explorer treats the overview as a fullscreen app: automatic
     // Do Not Disturb and fullscreen styling can change the clock/bell layout.
     for layer in [hwnd, ui_hwnd, top_hwnd] {
@@ -739,6 +749,7 @@ fn draw_card_face(
   window: &WindowInfo,
   size: RectF,
   text_format: &IDWriteTextFormat,
+  changed_icon: Option<&Rc<icon::Icon>>,
 ) -> Result<()> {
   let (w, h) = (size.width, size.height);
   let d = |px: i32| scale(dpi, px) as f32;
@@ -749,16 +760,19 @@ fn draw_card_face(
     let gap = d(8);
     let icon_size = card_icon_size(dpi, size);
     let top = ((h - (icon_size as f32 + gap + text_h)) / 2.0).round();
-    if let Some(icon) = icon::load(window.hwnd, icon_size) {
+    if let Some(icon) = changed_icon
+      .cloned()
+      .or_else(|| icon::load(window.hwnd, icon_size))
+    {
       let bitmap = gfx.bitmap_from_pixels(icon.size, icon.size, &icon.pixels)?;
-      let left = ((w - icon.size as f32) / 2.0).round();
+      let left = ((w - icon_size as f32) / 2.0).round();
       dc.DrawBitmap(
         &bitmap,
         Some(&gfx::rect_f(
           left,
           top,
-          left + icon.size as f32,
-          top + icon.size as f32,
+          left + icon_size as f32,
+          top + icon_size as f32,
         )),
         1.0,
         D2D1_INTERPOLATION_MODE_LINEAR,
@@ -788,6 +802,7 @@ fn card_surfaces(
   dpi: u32,
   window: &WindowInfo,
   size: RectF,
+  changed_icon: Option<&Rc<icon::Icon>>,
 ) -> Result<(IDCompositionSurface, IDCompositionSurface)> {
   let gfx = &scene.gfx;
   let frame = gfx.surface(size.width as i32, size.height as i32)?;
@@ -795,13 +810,13 @@ fn card_surfaces(
   let face = gfx.surface(size.width as i32, size.height as i32)?;
   let text_format = scene.card_format(dpi)?;
   gfx.draw(&face, |dc| {
-    draw_card_face(gfx, dc, dpi, window, size, &text_format)
+    draw_card_face(gfx, dc, dpi, window, size, &text_format, changed_icon)
   })?;
   Ok((frame, face))
 }
 
 fn make_card(scene: &Scene, dpi: u32, window: &WindowInfo, to: RectF) -> Result<Content> {
-  let (frame_surface, face_surface) = card_surfaces(scene, dpi, window, to)?;
+  let (frame_surface, face_surface) = card_surfaces(scene, dpi, window, to, None)?;
   let frame = scene.gfx.visual()?;
   let face = scene.gfx.visual()?;
   unsafe {
@@ -812,11 +827,62 @@ fn make_card(scene: &Scene, dpi: u32, window: &WindowInfo, to: RectF) -> Result<
     scene.cards.AddVisual(&frame, false, None)?;
     scene.cards.AddVisual(&face, true, &frame)?;
   }
+  let id = NEXT_CARD_ID.get();
+  NEXT_CARD_ID.set(id.wrapping_add(2));
+  request_icons(window.hwnd, id);
   Ok(Content::Card(Card {
     frame,
     face,
     drawn_width: to.width,
+    id,
+    icons: [None; 2],
+    changed_icon: None,
   }))
+}
+
+/// Keep the high-resolution shell icon until the application changes its
+/// window icon. Ask asynchronously so an unresponsive app can't stall Vista.
+fn request_icons(hwnd: HWND, id: usize) {
+  unsafe extern "system" fn reply(_: HWND, _: u32, tag: usize, result: LRESULT) {
+    unsafe {
+      let _ = PostMessageW(
+        Some(OVERLAY_HWND.get()),
+        WM_CARD_ICON,
+        WPARAM(tag),
+        LPARAM(result.0),
+      );
+    }
+  }
+  for kind in [ICON_SMALL, ICON_BIG] {
+    unsafe {
+      let _ = SendMessageCallbackW(
+        hwnd,
+        WM_GETICON,
+        WPARAM(kind as usize),
+        LPARAM(0),
+        Some(reply),
+        id | kind as usize,
+      );
+    }
+  }
+}
+
+fn on_card_icon(o: &mut Overlay, tag: usize, handle: HICON) {
+  let Some(card) = o.slots.iter_mut().find_map(|slot| match &mut slot.content {
+    Content::Card(card) if card.id == tag & !1 => Some(card),
+    _ => None,
+  }) else {
+    return;
+  };
+  let previous = card.icons[tag & 1].replace(handle);
+  if previous.is_none_or(|old| old == handle) {
+    return;
+  }
+  let dpi = unsafe { GetDpiForWindow(o.hwnd) };
+  card.changed_icon = icon::from_hicon(handle, scale(dpi, 64)).map(Rc::new);
+  card.drawn_width = 0.0;
+  redraw_resized_cards(o);
+  apply(o, o.openness);
 }
 
 /// Where a slot is drawn at the given openness, before any hover lift.
@@ -1173,6 +1239,11 @@ fn add_window(o: &mut Overlay, window: WindowInfo) {
 /// Watches every window while the overview is open, to add ones that
 /// appear and drop ones that close; see `on_any_window_event`.
 fn watch_windows(o: &mut Overlay) {
+  if o.include_minimized && SHELL_MESSAGE.get() != 0 {
+    unsafe {
+      let _ = RegisterShellHookWindow(o.hwnd);
+    }
+  }
   install_hooks(
     &mut o.window_hooks,
     &[
@@ -2161,6 +2232,9 @@ fn release_overview(hide: bool) {
     o.handover_pending.set(false);
     o.pending_windows.clear();
     stop_watching(&mut o.window_hooks);
+    unsafe {
+      let _ = DeregisterShellHookWindow(o.hwnd);
+    }
     stop_watching(&mut o.detail_hooks);
     // Taken out to be dropped (stopping the captures) once the overlay's
     // state is free; dropping the receivers also stops the workers.
@@ -2581,6 +2655,10 @@ fn set_input(o: &mut Overlay, input: Input) {
   let lifted = input.highlight();
   for slot in &mut o.slots {
     let lifted = Some(slot.window.hwnd) == lifted;
+    // A large-icon-only change doesn't always generate HSHELL_REDRAW.
+    if lifted && let Content::Card(card) = &slot.content {
+      request_icons(slot.window.hwnd, card.id);
+    }
     slot
       .lift
       .retarget(if lifted { 1.0 } else { 0.0 }, o.animate, HOVER_FADE);
@@ -2863,10 +2941,11 @@ fn redraw_resized_cards(o: &mut Overlay) {
     if (size.width - card.drawn_width).abs() < 0.5 {
       continue;
     }
-    let result = card_surfaces(scene, dpi, &slot.window, size).and_then(|(frame, face)| unsafe {
-      card.frame.SetContent(&frame)?;
-      card.face.SetContent(&face)
-    });
+    let result = card_surfaces(scene, dpi, &slot.window, size, card.changed_icon.as_ref())
+      .and_then(|(frame, face)| unsafe {
+        card.frame.SetContent(&frame)?;
+        card.face.SetContent(&face)
+      });
     match result {
       Ok(()) => card.drawn_width = size.width,
       Err(e) => log!("redrawing card for {} failed: {e}", slot.window.label()),
@@ -2980,6 +3059,21 @@ extern "system" fn top_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
   match msg {
+    WM_CARD_ICON => {
+      with(|o| on_card_icon(o, wparam.0, HICON(lparam.0 as _)));
+      LRESULT(0)
+    }
+    _ if msg != 0 && msg == SHELL_MESSAGE.get() && wparam.0 == HSHELL_REDRAW as usize => {
+      let target = HWND(lparam.0 as _);
+      with(|o| {
+        if let Some(slot) = o.slots.iter().find(|s| s.window.hwnd == target)
+          && let Content::Card(card) = &slot.content
+        {
+          request_icons(target, card.id);
+        }
+      });
+      LRESULT(0)
+    }
     WM_MOUSEACTIVATE if with(|o| o.yielding_focus) => LRESULT(MA_NOACTIVATEANDEAT as isize),
     WM_KEYDOWN if on_key(VIRTUAL_KEY(wparam.0 as u16)) => LRESULT(0),
     WM_TIMER if wparam.0 == CARET_TIMER => {
