@@ -926,3 +926,45 @@ fn calculator_close() {
   );
   assert_eq!(different, 0);
 }
+
+#[test]
+#[ignore = "requires an interactive desktop with a reserved taskbar area"]
+fn display_change_preserves_search() {
+  unsafe {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap();
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+  }
+  create().unwrap();
+  let mut cfg = config(Previews::Thumbnails);
+  show(&cfg);
+  settle();
+  let query = "VistaNoMatchingWindows391";
+  for unit in query.encode_utf16() {
+    on_char(unit);
+  }
+  settle();
+  with(|o| o.field.select_all());
+  // Exercise a real change in usable bounds without moving the user's taskbar.
+  cfg.show_taskbar = true;
+  display_changed(&cfg);
+  pump();
+  settle();
+  let mon = enumerate::primary_monitor();
+  assert_ne!(mon.work, mon.rect);
+  with(|o| {
+    assert_eq!(o.origin, mon.work);
+    assert_eq!(o.field.text(), query);
+    assert_eq!(o.field.selection(), (0, query.len()));
+    assert!(o.input.filtering());
+    assert!(o.grid_windows.is_empty());
+    for hwnd in [o.hwnd, o.top_hwnd, o.ui_hwnd] {
+      let mut bounds = RECT::default();
+      unsafe {
+        GetWindowRect(hwnd, &mut bounds).unwrap();
+      }
+      assert_eq!(Rect::from(bounds), mon.work);
+    }
+  });
+  close();
+  settle();
+}

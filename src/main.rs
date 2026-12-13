@@ -32,10 +32,11 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
   ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-  MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MSGFLT_ALLOW,
+  KillTimer, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MSGFLT_ALLOW,
   MessageBoxW, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-  SPI_SETDESKWALLPAPER, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE,
-  WM_HOTKEY, WM_QUIT, WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPED,
+  SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+  WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER,
+  WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, w};
 
@@ -43,6 +44,7 @@ use config::Config;
 use hotkey::{HOTKEY_ID, Hotkey};
 
 const WM_PREPARE_BACKDROP: u32 = WM_APP + 2;
+const DISPLAY_TIMER: usize = 1;
 
 struct App {
   config: Config,
@@ -142,10 +144,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
       overlay::prepare_backdrop();
       LRESULT(0)
     }
-    WM_DISPLAYCHANGE => {
-      log!("display changed");
-      overlay::prepare_backdrop();
-      unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE
+      if msg != WM_SETTINGCHANGE || wparam.0 as u32 == SPI_SETWORKAREA.0 =>
+    {
+      // Let Windows finish moving windows and updating the work area before
+      // reading new bounds. Several broadcasts can describe one change.
+      unsafe {
+        SetTimer(Some(hwnd), DISPLAY_TIMER, 100, None);
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+      }
+    }
+    WM_TIMER if wparam.0 == DISPLAY_TIMER => {
+      unsafe {
+        let _ = KillTimer(Some(hwnd), DISPLAY_TIMER);
+      }
+      let config = APP.with_borrow(|app| app.as_ref().unwrap().config.clone());
+      overlay::display_changed(&config);
+      LRESULT(0)
     }
     WM_DESTROY => {
       Hotkey::unregister(hwnd);

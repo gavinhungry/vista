@@ -1380,6 +1380,29 @@ pub fn show(config: &Config) {
     return;
   }
 
+  open(config, animate, None);
+}
+
+/// A primary monitor change can replace the entire window inventory, not
+/// just the grid bounds. Rebuild in place without replaying the opening.
+pub fn display_changed(config: &Config) {
+  if !is_visible() {
+    prepare_backdrop();
+    return;
+  }
+  if with(|o| leaving(o)) {
+    return;
+  }
+  end_drag();
+  hosted_close::restore_all();
+  let saved = with(|o| (o.field.clone(), o.input.clear_hover()));
+  release_overview(false);
+  open(config, config.animations.enabled(), Some(saved));
+}
+
+fn open(config: &Config, animations_enabled: bool, saved: Option<(Field, Input)>) {
+  let rebuilding = saved.is_some();
+  let animate = animations_enabled && !rebuilding;
   let (hwnd, ui_hwnd, top_hwnd) = with(|o| (o.hwnd, o.ui_hwnd, o.top_hwnd));
   let monitor = enumerate::primary_monitor();
   let origin = if config.show_taskbar {
@@ -1417,6 +1440,9 @@ pub fn show(config: &Config) {
   let gap = scale(dpi, 24);
   let grid = layout::layout(&rects, area, gap);
   if grid.slots.is_empty() && !windows.is_empty() {
+    if rebuilding {
+      finish_close();
+    }
     return;
   }
 
@@ -1494,7 +1520,8 @@ pub fn show(config: &Config) {
       ));
     }
     o.slots = slots;
-    o.field.clear();
+    let (field, input) = saved.unwrap_or_else(|| (Field::default(), Input::Filter(None)));
+    o.field = field;
     o.high_surrogate = None;
     o.input = Input::Filter(None);
     o.search_hover = SearchHit::Outside;
@@ -1507,7 +1534,18 @@ pub fn show(config: &Config) {
       log!("search box failed: {e}");
     }
     o.openness = if animate { 0.0 } else { 1.0 };
-    apply(o, o.openness);
+    if rebuilding {
+      update_filter(o);
+      if input
+        .highlight()
+        .is_none_or(|hwnd| o.grid_windows.contains(&hwnd))
+      {
+        set_input(o, input);
+      }
+      o.animate = animations_enabled;
+    } else {
+      apply(o, o.openness);
+    }
     if animate {
       start_animation(o, 1.0);
     }
@@ -1526,7 +1564,7 @@ pub fn show(config: &Config) {
     // At the desktop-aligned endpoint, put the previews over their real
     // windows before the opaque base covers those windows.
     for target in [ui_hwnd, top_hwnd, hwnd] {
-      let (after, flags) = if target == hwnd {
+      let (after, flags) = if target == hwnd && !rebuilding {
         (Some(HWND_TOPMOST), SWP_SHOWWINDOW)
       } else {
         (None, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER)
@@ -1549,9 +1587,11 @@ pub fn show(config: &Config) {
     finish_close();
     return;
   }
-  unsafe {
-    focus(hwnd);
-    let _ = SetFocus(Some(hwnd));
+  if !rebuilding {
+    unsafe {
+      focus(hwnd);
+      let _ = SetFocus(Some(hwnd));
+    }
   }
   with(|o| {
     o.open_close_previews = config.open_close_previews;
@@ -2101,6 +2141,10 @@ fn finish_close() {
     // Still handing off, so the deactivation this causes is ignored.
     focus(target);
   }
+  release_overview(true);
+}
+
+fn release_overview(hide: bool) {
   let (hwnd, ui_hwnd, top_hwnd, stack, slots, capture_rx, late_capture_rx) = with(|o| {
     o.animation = None;
     o.openness = 0.0;
@@ -2143,9 +2187,11 @@ fn finish_close() {
     let _ = KillTimer(Some(hwnd), CLOSE_WATCH_TIMER);
     // Reveal the desktop underneath the aligned previews first. Removing
     // the previews while the base is still visible exposes plain wallpaper.
-    let _ = ShowWindow(hwnd, SW_HIDE);
-    let _ = ShowWindow(ui_hwnd, SW_HIDE);
-    let _ = ShowWindow(top_hwnd, SW_HIDE);
+    if hide {
+      let _ = ShowWindow(hwnd, SW_HIDE);
+      let _ = ShowWindow(ui_hwnd, SW_HIDE);
+      let _ = ShowWindow(top_hwnd, SW_HIDE);
+    }
   }
   drop(stack);
   with(|o| {
