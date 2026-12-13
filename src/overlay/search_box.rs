@@ -77,12 +77,10 @@ pub(super) struct SearchBox {
   clear_format: IDWriteTextFormat,
 }
 
-/// Text area of the search box, and the caret and selection positions within
-/// the text, all in pixels.
+/// Text area of the search box and the caret position in pixels.
 struct SearchText {
   layout: IDWriteTextLayout,
   caret: f32,
-  selection: (f32, f32),
   /// Top and bottom of the line of text.
   line: (f32, f32),
 }
@@ -104,22 +102,80 @@ fn search_text(gfx: &Gfx, sb: &SearchBox, field: &Field) -> Result<SearchText> {
       layout.HitTestTextPosition(pos as u32, false, &mut x, &mut y, &mut metrics)?;
       Ok((x, metrics))
     };
-    let x_at = |pos: usize| -> Result<f32> { Ok(hit(pos)?.0) };
     let (_, first) = hit(0)?;
     let line = (first.top, first.top + first.height);
-    let (caret, selection) = if field.is_empty() {
-      (0.0, (0.0, 0.0))
+    let caret = if field.is_empty() {
+      0.0
     } else {
-      let (start, end) = field.selection();
-      (x_at(field.caret())?, (x_at(start)?, x_at(end)?))
+      hit(field.caret())?.0
     };
     Ok(SearchText {
       layout,
       caret,
-      selection,
       line,
     })
   }
+}
+
+// A contiguous UTF-16 range can span disjoint visual runs. DirectWrite
+// reports the required capacity even when the initial buffer is too small.
+fn selection_regions(
+  layout: &IDWriteTextLayout,
+  start: usize,
+  end: usize,
+) -> Result<Vec<DWRITE_HIT_TEST_METRICS>> {
+  let mut regions = vec![DWRITE_HIT_TEST_METRICS::default(); 1];
+  let mut count = 0;
+  let hit = |regions: &mut [DWRITE_HIT_TEST_METRICS], count: &mut u32| unsafe {
+    layout.HitTestTextRange(
+      start as u32,
+      (end - start) as u32,
+      0.0,
+      0.0,
+      Some(regions),
+      count,
+    )
+  };
+  let result = hit(&mut regions, &mut count);
+  if count as usize > regions.len() {
+    regions.resize(count as usize, DWRITE_HIT_TEST_METRICS::default());
+    hit(&mut regions, &mut count)?;
+  } else {
+    result?;
+  }
+  regions.truncate(count as usize);
+  Ok(regions)
+}
+
+#[test]
+fn mixed_direction_selection_has_a_visual_gap() -> Result<()> {
+  use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWriteCreateFactory, IDWriteFactory,
+  };
+  let text: Vec<u16> = "abc אבג xyz".encode_utf16().collect();
+  let layout = unsafe {
+    let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+    let format = factory.CreateTextFormat(
+      w!("Segoe UI"),
+      None,
+      DWRITE_FONT_WEIGHT_NORMAL,
+      DWRITE_FONT_STYLE_NORMAL,
+      DWRITE_FONT_STRETCH_NORMAL,
+      20.0,
+      w!(""),
+    )?;
+    factory.CreateTextLayout(&text, &format, 600.0, 40.0)?
+  };
+  // Select "bc " and the first Hebrew letter. The two unselected Hebrew
+  // letters appear between them, not after the highlighted range.
+  let mut regions = selection_regions(&layout, 1, 5)?;
+  regions.sort_by(|a, b| a.left.total_cmp(&b.left));
+  assert_eq!(regions.len(), 2);
+  assert!(regions[0].left + regions[0].width < regions[1].left);
+  assert_eq!(regions[1].textPosition, 4);
+  assert_eq!(regions[1].length, 1);
+  Ok(())
 }
 
 /// Which part of the search box the mouse is over.
@@ -195,7 +251,7 @@ pub(super) fn search_pos_at(o: &Overlay, x: f32) -> usize {
   if hit.is_err() {
     return o.field.caret();
   }
-  // A hit on a character's right half puts the caret after it.
+  // A hit on a character's trailing half puts the caret after it.
   metrics.textPosition as usize
     + if trailing.as_bool() {
       metrics.length as usize
@@ -384,16 +440,22 @@ fn draw_search_box(
     s = s.min((text_w - avail).max(0.0)).max(0.0);
     scroll.set(s);
     let x = left - s;
+    let (start, end) = field.selection();
+    let selection = if focused && start < end {
+      selection_regions(&st.layout, start, end)?
+    } else {
+      Vec::new()
+    };
 
     dc.PushAxisAlignedClip(
       &gfx::rect_f(left, 0.0, right, h),
       D2D1_ANTIALIAS_MODE_ALIASED,
     );
-    let (sel_start, sel_end) = st.selection;
     let (line_top, line_bottom) = (st.line.0 + dy, st.line.1 + dy);
-    if focused && sel_end > sel_start {
+    for region in selection {
+      let left = x + region.left;
       dc.FillRectangle(
-        &gfx::rect_f(x + sel_start, line_top, x + sel_end, line_bottom),
+        &gfx::rect_f(left, line_top, left + region.width, line_bottom),
         &selected,
       );
     }
