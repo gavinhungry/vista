@@ -385,9 +385,7 @@ struct Overlay {
   caret_on: bool,
   /// Which part of the search box the mouse is over.
   search_hover: SearchHit,
-  /// Set while the mouse button is held after pressing in the search box,
-  /// to select text by dragging.
-  dragging: bool,
+  left_press: LeftPress,
   /// How previews are drawn this time the overview is open.
   previews: Previews,
   /// Captures being started on the worker thread, and when that began and
@@ -545,7 +543,7 @@ pub fn create() -> Result<()> {
       backdrop_offset: (0.0, 0.0),
       caret_on: true,
       search_hover: SearchHit::Outside,
-      dragging: false,
+      left_press: LeftPress::Idle,
       previews: Previews::default(),
       capture_rx: None,
       capture_start: None,
@@ -1393,7 +1391,7 @@ pub fn display_changed(config: &Config) {
   if with(|o| leaving(o)) {
     return;
   }
-  end_drag();
+  end_press();
   hosted_close::restore_all();
   let saved = with(|o| (o.field.clone(), o.input.clear_hover()));
   release_overview(false);
@@ -2152,7 +2150,7 @@ fn release_overview(hide: bool) {
     o.dirty_stack = false;
     o.grid = layout::Layout::default();
     o.grid_windows.clear();
-    o.dragging = false;
+    o.left_press = LeftPress::Idle;
     o.input = Input::Filter(None);
     o.handing_off = false;
     o.yielding_focus = false;
@@ -2370,19 +2368,30 @@ fn mouse_point(lparam: LPARAM) -> (f32, f32) {
   (x, y)
 }
 
-/// A press in the search box's text puts the caret there (Shift extends the
-/// selection) and starts a drag to select. Returns whether it did.
-fn on_button_down(lparam: LPARAM) -> bool {
+/// Only a release paired with a click press may activate a preview. Capture
+/// loss cancels the whole gesture, even if the release reaches us later.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftPress {
+  Idle,
+  Click,
+  Selecting,
+}
+
+fn on_button_down(lparam: LPARAM) {
   let (x, y) = mouse_point(lparam);
   let started = with(|o| {
-    if leaving(o) || search_hit(o, x, y) != SearchHit::Box {
+    if leaving(o) {
+      return false;
+    }
+    if search_hit(o, x, y) != SearchHit::Box {
+      o.left_press = LeftPress::Click;
       return false;
     }
     let pos = search_pos_at(o, x);
     o.field.set_caret(pos, key_down(VK_SHIFT));
     set_input(o, Input::Filter(None));
     reset_blink(o);
-    o.dragging = true;
+    o.left_press = LeftPress::Selecting;
     refresh_search(o);
     true
   });
@@ -2392,18 +2401,16 @@ fn on_button_down(lparam: LPARAM) -> bool {
       SetCapture(with(|o| o.hwnd));
     }
   }
-  started
 }
 
-/// Ends a drag-to-select; returns whether one was in progress.
-fn end_drag() -> bool {
-  let was = with(|o| std::mem::replace(&mut o.dragging, false));
-  if was {
+fn end_press() -> LeftPress {
+  let press = with(|o| std::mem::replace(&mut o.left_press, LeftPress::Idle));
+  if press == LeftPress::Selecting {
     unsafe {
       let _ = ReleaseCapture();
     }
   }
-  was
+  press
 }
 
 /// A double-click in the search box's text selects the word under it.
@@ -2607,7 +2614,7 @@ fn on_mouse_move() {
         let _ = ScreenToClient(o.hwnd, &mut client);
       }
       // Dragging from the search box selects text, wherever the mouse goes.
-      if o.dragging {
+      if o.left_press == LeftPress::Selecting {
         let pos = search_pos_at(o, client.x as f32);
         o.field.set_caret(pos, true);
         reset_blink(o);
@@ -2922,7 +2929,7 @@ fn update_filter(o: &mut Overlay) {
 fn on_middle_click(lparam: LPARAM) {
   let (x, y) = mouse_point(lparam);
   let target = with(|o| {
-    if o.dragging || o.handing_off || o.animation.is_some() {
+    if o.left_press == LeftPress::Selecting || o.handing_off || o.animation.is_some() {
       return None;
     }
     let index = hit_test(o, x, y)?;
@@ -2940,7 +2947,7 @@ fn update_cursor() {
     if leaving(o) {
       return IDC_ARROW;
     }
-    if o.dragging {
+    if o.left_press == LeftPress::Selecting {
       return IDC_IBEAM;
     }
     match o.search_hover {
@@ -3029,7 +3036,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         // A move straight onto the taskbar can leave without a final
         // WM_MOUSEMOVE. A synthetic leave mustn't cancel keyboard selection.
         let mut pt = POINT::default();
-        if !o.dragging && unsafe { GetCursorPos(&mut pt) }.is_ok() && pt != o.last_cursor {
+        if o.left_press != LeftPress::Selecting
+          && unsafe { GetCursorPos(&mut pt) }.is_ok()
+          && pt != o.last_cursor
+        {
           o.last_cursor = pt;
           set_input(o, o.input.motion(None));
         } else {
@@ -3052,13 +3062,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
     WM_LBUTTONUP => {
       // A press in the search box was handled on the way down.
-      if !end_drag() {
+      if end_press() == LeftPress::Click {
         on_click(lparam);
       }
       LRESULT(0)
     }
     WM_CAPTURECHANGED => {
-      with(|o| o.dragging = false);
+      with(|o| o.left_press = LeftPress::Idle);
       LRESULT(0)
     }
     WM_MBUTTONUP => {
@@ -3066,7 +3076,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
       LRESULT(0)
     }
     WM_RBUTTONUP => {
-      if !with(|o| leaving(o) || o.dragging) {
+      if !with(|o| leaving(o) || o.left_press == LeftPress::Selecting) {
         close();
       }
       LRESULT(0)

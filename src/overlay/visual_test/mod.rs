@@ -968,3 +968,41 @@ fn display_change_preserves_search() {
   close();
   settle();
 }
+
+#[test]
+#[ignore = "requires an interactive desktop"]
+fn interrupted_selection_does_not_click_through() {
+  use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEWHEEL};
+  unsafe {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap();
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+  }
+  create().unwrap();
+  show(&config(Previews::Thumbnails));
+  settle();
+  let (hwnd, field) = with(|o| {
+    let x = o.origin.width() / 2;
+    let y = scale(
+      unsafe { GetDpiForWindow(o.hwnd) },
+      SEARCH_MARGIN + SEARCH_HEIGHT / 2,
+    );
+    (o.hwnd, LPARAM((y << 16 | x) as isize))
+  });
+  let send = |msg, pos| unsafe {
+    let buttons = if msg == WM_MOUSEWHEEL { 120 << 16 } else { 0 };
+    SendMessageW(hwnd, msg, Some(WPARAM(buttons)), Some(pos));
+  };
+  let gap = LPARAM(0);
+  send(WM_LBUTTONDOWN, field);
+  send(WM_MOUSEWHEEL, gap);
+  send(WM_RBUTTONUP, gap);
+  assert!(with(|o| o.left_press == LeftPress::Selecting));
+  unsafe { ReleaseCapture().unwrap() };
+  assert!(!with(|o| o.left_press == LeftPress::Selecting));
+  send(WM_LBUTTONUP, gap);
+  assert!(is_open());
+  send(WM_LBUTTONDOWN, gap);
+  send(WM_LBUTTONUP, gap);
+  settle();
+  assert!(!is_visible());
+}
