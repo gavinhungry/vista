@@ -219,9 +219,20 @@ pub fn class_name(hwnd: HWND) -> String {
 }
 
 pub fn title(hwnd: HWND) -> String {
-  let mut buf = [0u16; 512];
-  let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
-  String::from_utf16_lossy(&buf[..n.max(0) as usize])
+  // Keep ordinary titles on the stack. A full buffer may have cut through
+  // a surrogate pair, and the caption can grow between reads.
+  let mut short = [0u16; 512];
+  let mut long = Vec::new();
+  let mut buf = short.as_mut_slice();
+  loop {
+    let n = unsafe { GetWindowTextW(hwnd, buf) }.max(0) as usize;
+    if n + 1 < buf.len() {
+      return String::from_utf16_lossy(&buf[..n]);
+    }
+    let capacity = buf.len() * 2;
+    long.resize(capacity, 0);
+    buf = &mut long;
+  }
 }
 
 fn process_name(hwnd: HWND) -> String {
@@ -549,6 +560,35 @@ pub fn surfaces(monitor: Monitor, area: Rect, below: Option<HWND>) -> Vec<Surfac
 #[cfg(test)]
 mod tests {
   use super::*;
+  use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+  use windows::core::{HSTRING, w};
+
+  #[test]
+  fn long_title_keeps_surrogate_pair_and_searchable_suffix() {
+    let caption = format!("{}🌅 searchable suffix", "a".repeat(510));
+    let actual = unsafe {
+      let hwnd = CreateWindowExW(
+        Default::default(),
+        w!("STATIC"),
+        &HSTRING::from(&caption),
+        Default::default(),
+        0,
+        0,
+        0,
+        0,
+        Some(HWND_MESSAGE),
+        None,
+        None,
+        None,
+      )
+      .unwrap();
+      let text = title(hwnd);
+      DestroyWindow(hwnd).unwrap();
+      text
+    };
+    assert!(crate::search::matches("searchable suffix", &actual, ""));
+    assert_eq!(actual, caption);
+  }
 
   fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
     Rect {
