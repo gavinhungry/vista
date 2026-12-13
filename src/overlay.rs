@@ -1283,6 +1283,11 @@ fn retitle(o: &mut Overlay, index: usize) {
 /// they belong in the overview.
 fn on_new_windows() {
   let prompt = with(|o| {
+    // Keep the queue and its repeating timer alive during dismissal. A
+    // reversal still needs these windows; finish_close clears both.
+    if leaving(o) {
+      return None;
+    }
     unsafe {
       let _ = KillTimer(Some(o.hwnd), NEW_WINDOWS_TIMER);
     }
@@ -1299,9 +1304,6 @@ fn on_new_windows() {
           None,
         );
       }
-    }
-    if leaving(o) {
-      return None;
     }
     for (hwnd, _) in due {
       if o.slots.iter().any(|s| {
@@ -1347,9 +1349,10 @@ pub fn show(config: &Config) {
       unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, position_only());
       }
-      refresh_stack();
-      with(|o| apply(o, o.openness));
     }
+    // Ordinary hotkey reversals can also follow a move or resize.
+    refresh_stack();
+    with(|o| apply(o, o.openness));
     if was_handing_off {
       unsafe {
         let _ = SetForegroundWindow(hwnd);
@@ -1833,6 +1836,8 @@ fn refresh_stack() {
     if !o.animate || o.animation.is_none() {
       return;
     }
+    let opening = o.animation.as_ref().is_some_and(|a| a.to == 1.0);
+    let mut layout_changed = false;
     sources.retain_mut(|s| {
       if s.role != Role::Moving {
         return true;
@@ -1846,14 +1851,17 @@ fn refresh_stack() {
           return false;
         }
         slot.window.rect = s.frame;
-        slot.from = RectF::from(s.frame.offset(-o.origin.left, -o.origin.top));
+        let rect = s.frame.offset(-o.origin.left, -o.origin.top);
+        slot.from = RectF::from(rect);
+        if opening && slot.layout_rect != rect {
+          slot.layout_rect = rect;
+          layout_changed |= slot.visible;
+        }
       } else {
         // A newly shown window can contribute pixels before it gets a slot.
         // Its initial SHOW notification may have been consumed while yielding
         // focus. Recheck eligibility if the hotkey reverses that dismissal.
-        if o.animation.as_ref().is_some_and(|a| a.to == 1.0)
-          && !o.pending_windows.iter().any(|(h, _)| *h == s.hwnd)
-        {
+        if opening && !o.pending_windows.iter().any(|(h, _)| *h == s.hwnd) {
           on_any_window_event(o, EVENT_OBJECT_SHOW, s.hwnd);
         }
         s.role = Role::Stationary;
@@ -1877,6 +1885,9 @@ fn refresh_stack() {
     }
     if let Err(e) = sync_stack(o, monitor, sources) {
       log!("updating wallpaper clip: {e}");
+    }
+    if layout_changed {
+      relayout(o);
     }
   });
 }
