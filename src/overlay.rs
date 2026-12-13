@@ -110,6 +110,8 @@ const NEW_WINDOW_DELAY: Duration = Duration::from_millis(100);
 /// Fires once a new capture has been watched long enough to tell whether
 /// it's fast, for a window that sends no more frames to check it on.
 const JUDGE_TIMER: usize = 5;
+const CLOSE_WATCH_TIMER: usize = 6;
+const CLOSE_WATCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy)]
 struct RectF {
@@ -198,6 +200,21 @@ struct Card {
   drawn_width: f32,
 }
 
+/// An ignored close mustn't turn an unrelated future popup into a Save prompt.
+struct CloseWatch {
+  hook: HWINEVENTHOOK,
+  expires: Instant,
+  hosted: bool,
+}
+
+impl Drop for CloseWatch {
+  fn drop(&mut self) {
+    unsafe {
+      let _ = UnhookWinEvent(self.hook);
+    }
+  }
+}
+
 struct Slot {
   window: WindowInfo,
   capture_request: capture::Request,
@@ -212,8 +229,7 @@ struct Slot {
   /// Hover effect, 0..1: grown when hovered.
   lift: Fade,
   /// Set while waiting for the window to close after a middle-click.
-  watch: Option<HWINEVENTHOOK>,
-  hosted_close: bool,
+  watch: Option<CloseWatch>,
   /// Whether the window matches the filter query.
   visible: bool,
   /// Opacity from the filter, 0..1.
@@ -254,7 +270,6 @@ impl Slot {
       content,
       lift: Fade::default(),
       watch: None,
-      hosted_close: false,
       visible,
       shown: Fade::at(if visible { 1.0 } else { 0.0 }),
       radius,
@@ -1307,7 +1322,10 @@ fn on_new_windows() {
     }
     for (hwnd, _) in due {
       if o.slots.iter().any(|s| {
-        s.watch.is_some() && s.hosted_close && hosted_close::is_modal_for(s.window.hwnd, hwnd)
+        s.watch
+          .as_ref()
+          .is_some_and(|w| w.hosted && w.expires > Instant::now())
+          && hosted_close::is_modal_for(s.window.hwnd, hwnd)
       }) {
         return Some(hwnd);
       }
@@ -2116,17 +2134,13 @@ fn finish_close() {
   });
   for slot in &slots {
     log_capture_timing(&slot.window, slot.capture.borrow().as_ref());
-    if let Some(hook) = slot.watch {
-      unsafe {
-        let _ = UnhookWinEvent(hook);
-      }
-    }
   }
   unsafe {
     let _ = KillTimer(Some(hwnd), CARET_TIMER);
     let _ = KillTimer(Some(hwnd), HANDOVER_TIMER);
     let _ = KillTimer(Some(hwnd), JUDGE_TIMER);
     let _ = KillTimer(Some(hwnd), NEW_WINDOWS_TIMER);
+    let _ = KillTimer(Some(hwnd), CLOSE_WATCH_TIMER);
     // Reveal the desktop underneath the aligned previews first. Removing
     // the previews while the base is still visible exposes plain wallpaper.
     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -2579,6 +2593,25 @@ fn on_mouse_move() {
   }
 }
 
+fn expire_close_watches(o: &mut Overlay) {
+  let now = Instant::now();
+  let mut active = false;
+  for slot in &mut o.slots {
+    if let Some(watch) = &slot.watch {
+      if watch.expires <= now {
+        slot.watch = None;
+      } else {
+        active = true;
+      }
+    }
+  }
+  if !active {
+    unsafe {
+      let _ = KillTimer(Some(o.hwnd), CLOSE_WATCH_TIMER);
+    }
+  }
+}
+
 /// Install the dialog watch before the close request can dispatch events.
 fn watch_close(o: &mut Overlay, index: usize) -> Option<(HWND, u32, bool)> {
   let slot = &mut o.slots[index];
@@ -2594,7 +2627,10 @@ fn watch_close(o: &mut Overlay, index: usize) -> Option<(HWND, u32, bool)> {
     return None;
   }
   // Already watched: it was asked before and is still here, so ask again.
-  if slot.watch.is_some() {
+  let expires = Instant::now() + CLOSE_WATCH_TIMEOUT;
+  if let Some(watch) = &mut slot.watch {
+    watch.expires = expires;
+    watch.hosted = false;
     return Some((hwnd, pid, hosted));
   }
   unsafe {
@@ -2611,7 +2647,12 @@ fn watch_close(o: &mut Overlay, index: usize) -> Option<(HWND, u32, bool)> {
       log!("SetWinEventHook for {} failed", slot.window.label());
       return None;
     }
-    slot.watch = Some(hook);
+    slot.watch = Some(CloseWatch {
+      hook,
+      expires,
+      hosted: false,
+    });
+    SetTimer(Some(o.hwnd), CLOSE_WATCH_TIMER, 250, None);
     log!("closing {}", slot.window.label());
     Some((hwnd, pid, hosted))
   }
@@ -2627,8 +2668,9 @@ fn request_close(hwnd: HWND, pid: u32, hosted: bool) {
         .slots
         .iter_mut()
         .find(|s| s.window.hwnd == hwnd && s.window.pid == pid)
+        && let Some(watch) = &mut slot.watch
       {
-        slot.hosted_close = true;
+        watch.hosted = true;
       }
     });
   }
@@ -2640,11 +2682,8 @@ fn request_close(hwnd: HWND, pid: u32, hosted: bool) {
         .slots
         .iter_mut()
         .find(|s| s.window.hwnd == hwnd && s.window.pid == pid)
-        && let Some(hook) = slot.watch.take()
       {
-        unsafe {
-          let _ = UnhookWinEvent(hook);
-        }
+        slot.watch = None;
       }
     });
   }
@@ -2704,7 +2743,11 @@ fn on_window_event(hook: HWINEVENTHOOK, event: u32, hwnd: HWND) {
     }
     // Watching a window asked to close (its closing is seen by the watch on
     // every window).
-    let index = o.slots.iter().position(|s| s.watch == Some(hook))?;
+    let index = o.slots.iter().position(|s| {
+      s.watch
+        .as_ref()
+        .is_some_and(|w| w.hook == hook && w.expires > Instant::now())
+    })?;
     let target = o.slots[index].window.hwnd;
     match event {
       EVENT_OBJECT_SHOW
@@ -2728,9 +2771,6 @@ fn on_window_event(hook: HWINEVENTHOOK, event: u32, hwnd: HWND) {
 fn remove_slot(o: &mut Overlay, index: usize) {
   let slot = o.slots.remove(index);
   unsafe {
-    if let Some(hook) = slot.watch {
-      let _ = UnhookWinEvent(hook);
-    }
     match slot.content {
       Content::Thumbnail => {
         o.stack.remove(slot.window.hwnd);
@@ -2919,6 +2959,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     }
     WM_TIMER if wparam.0 == NEW_WINDOWS_TIMER => {
       on_new_windows();
+      LRESULT(0)
+    }
+    WM_TIMER if wparam.0 == CLOSE_WATCH_TIMER => {
+      with(expire_close_watches);
       LRESULT(0)
     }
     WM_CHAR => {
