@@ -439,7 +439,7 @@ pub(super) fn draw_search(o: &Overlay) {
       dpi,
       search,
       &o.field,
-      o.highlight.is_none(),
+      o.input.filtering(),
       o.caret_on,
       o.search_hover,
     )
@@ -475,7 +475,7 @@ pub(super) fn reset_blink(o: &mut Overlay) {
 /// The caret blink timer: toggles the caret while the box has focus.
 pub(super) fn on_blink() {
   with(|o| {
-    if o.highlight.is_some() || o.search.is_none() {
+    if !o.input.filtering() || o.search.is_none() {
       return;
     }
     o.caret_on = !o.caret_on;

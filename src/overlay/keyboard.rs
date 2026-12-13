@@ -1,6 +1,7 @@
 //! Keyboard input while the overview is open: typing into the search box,
 //! and moving the selection between windows in the grid.
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
   GetKeyState, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
   VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
@@ -8,138 +9,48 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::search_box::{draw_search, reset_blink};
 use super::{
-  Overlay, activate, apply, close, highlighted_index, leaving, set_highlight, update_filter, with,
+  Input, Overlay, activate, apply, close, highlighted_index, leaving, set_input, update_filter,
+  with,
 };
+use crate::enumerate::Rect;
+use crate::layout::{Direction, Layout};
 use crate::search::Motion;
 
-/// Matching windows in layout order: rows top to bottom, each left to right.
-fn layout_order(o: &Overlay) -> Vec<usize> {
-  let centre = |i: usize| o.slots[i].to.top + o.slots[i].to.height / 2.0;
-  let same_row = o.gap as f32 / 2.0;
-  let mut order: Vec<usize> = (0..o.slots.len()).filter(|&i| o.slots[i].visible).collect();
-  // Slots in a row share a centre line, give or take rounding.
-  order.sort_by(|&a, &b| {
-    if (centre(a) - centre(b)).abs() < same_row {
-      o.slots[a].to.left.total_cmp(&o.slots[b].to.left)
-    } else {
-      centre(a).total_cmp(&centre(b))
+enum Navigation {
+  Arrow(Direction),
+  Tab(bool),
+}
+
+/// Resolve the starting window in layout order, never by its stacking index.
+fn navigate(
+  grid: &Layout,
+  windows: &[HWND],
+  area: Rect,
+  input: Input,
+  action: Navigation,
+) -> Input {
+  let current = input
+    .highlight()
+    .and_then(|hwnd| windows.iter().position(|&w| w == hwnd));
+  let next = match action {
+    Navigation::Tab(backwards) => grid.cycle(current, backwards),
+    Navigation::Arrow(direction) => {
+      let neighbour = current.and_then(|i| grid.neighbour(i, direction));
+      match (neighbour, direction, current) {
+        (None, Direction::Up, _) => return Input::Filter(None),
+        (None, Direction::Down, None) => grid.entry_point(area),
+        _ => neighbour.or(current),
+      }
     }
-  });
-  order
+  };
+  next
+    .and_then(|i| windows.get(i))
+    .map_or(input, |&hwnd| Input::Keyboard(hwnd))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction {
-  Left,
-  Right,
-  Up,
-  Down,
-}
-
-/// The nearest matching window from slot `from` in `direction`. Left and
-/// Right stay within the row; Up and Down go to the nearest row, then the
-/// horizontally closest window in it.
-fn neighbour(o: &Overlay, from: usize, direction: Direction) -> Option<usize> {
-  let centre = |i: usize| {
-    let r = o.slots[i].to;
-    (r.left + r.width / 2.0, r.top + r.height / 2.0)
-  };
-  let (fx, fy) = centre(from);
-  let same_row = o.gap as f32 / 2.0;
-  let candidates = (0..o.slots.len())
-    .filter(|&i| i != from && o.slots[i].visible)
-    .map(|i| {
-      let (x, y) = centre(i);
-      (i, x - fx, y - fy)
-    });
-  match direction {
-    Direction::Left | Direction::Right => {
-      let sign = if direction == Direction::Right {
-        1.0
-      } else {
-        -1.0
-      };
-      candidates
-        .filter(|&(_, dx, dy)| dy.abs() < same_row && dx * sign > 0.0)
-        .min_by(|a, b| (a.1 * sign).total_cmp(&(b.1 * sign)))
-        .map(|(i, ..)| i)
-    }
-    Direction::Up | Direction::Down => {
-      let sign = if direction == Direction::Down {
-        1.0
-      } else {
-        -1.0
-      };
-      let ahead: Vec<_> = candidates
-        .filter(|&(_, _, dy)| dy * sign >= same_row)
-        .collect();
-      let nearest_row = ahead.iter().map(|c| c.2 * sign).reduce(f32::min)?;
-      ahead
-        .into_iter()
-        .filter(|c| c.2 * sign - nearest_row < same_row)
-        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-        .map(|(i, ..)| i)
-    }
-  }
-}
-
-/// Moves the keyboard selection: from the search box, Down enters the top
-/// row at the window nearest the centre, under the box; within the grid,
-/// between windows, with Up from the top row returning to the box.
-fn move_highlight(o: &mut Overlay, direction: Direction) {
-  let next = match highlighted_index(o) {
-    None if direction == Direction::Down => match entry_point(o) {
-      Some(next) => Some(next),
-      None => return,
-    },
-    None => return,
-    Some(from) => match neighbour(o, from, direction) {
-      Some(next) => Some(next),
-      None if direction == Direction::Up => None,
-      None => return,
-    },
-  };
-  set_highlight(o, next);
-}
-
-/// The window Down from the search box lands on: the top-row window nearest
-/// the centre, under the box. Ties go to the left one.
-fn entry_point(o: &Overlay) -> Option<usize> {
-  let order = layout_order(o);
-  let first = *order.first()?;
-  let centre_y = |i: usize| o.slots[i].to.top + o.slots[i].to.height / 2.0;
-  let centre_x = |i: usize| o.slots[i].to.left + o.slots[i].to.width / 2.0;
-  let middle = (o.area.left + o.area.right) as f32 / 2.0;
-  // Layout order lists the top row first, left to right, and min_by keeps
-  // the first of equals.
-  order
-    .iter()
-    .copied()
-    .take_while(|&i| (centre_y(i) - centre_y(first)).abs() < o.gap as f32 / 2.0)
-    .min_by(|&a, &b| {
-      (centre_x(a) - middle)
-        .abs()
-        .total_cmp(&(centre_x(b) - middle).abs())
-    })
-}
-
-/// Tab and Shift+Tab: the next or previous window in layout order,
-/// wrapping. Does nothing while the search box has focus.
-fn cycle_highlight(o: &mut Overlay, backwards: bool) {
-  let Some(current) = highlighted_index(o) else {
-    return;
-  };
-  let order = layout_order(o);
-  let Some(pos) = order.iter().position(|&i| i == current) else {
-    return;
-  };
-  let n = order.len();
-  let next = if backwards {
-    order[(pos + n - 1) % n]
-  } else {
-    order[(pos + 1) % n]
-  };
-  set_highlight(o, Some(next));
+fn move_highlight(o: &mut Overlay, action: Navigation) {
+  let next = navigate(&o.grid, &o.grid_windows, o.area, o.input, action);
+  set_input(o, next);
 }
 
 /// A character typed while open. With the search box focused it edits the
@@ -150,20 +61,19 @@ pub(super) fn on_char(unit: u16) {
     if leaving(o) {
       return;
     }
-    reset_blink(o);
-    // AltGr arrives as Ctrl+Alt and does type characters.
+    // AltGr arrives as Ctrl+Alt and does type characters. Ignore the control
+    // characters generated by navigation keys before changing input mode.
     let ctrl = key_down(VK_CONTROL) && !key_down(VK_MENU);
-    if o.highlight.is_some() {
-      if unit == u16::from(b'/') {
-        set_highlight(o, None);
-        return;
-      }
-      // Editing keys like Backspace only apply while the box has focus.
-      if unit < 0x20 || unit == 0x7F || ctrl {
-        return;
-      }
-      set_highlight(o, None);
+    if !o.input.filtering() && unit == u16::from(b'/') {
+      set_input(o, Input::Filter(None));
+      return;
     }
+    let editing = o.input.filtering() && matches!(unit, 0x08 | 0x7F);
+    if !editing && (unit < 0x20 || unit == 0x7F || ctrl) {
+      return;
+    }
+    set_input(o, Input::Filter(None));
+    reset_blink(o);
     match unit {
       0x08 => o.field.backspace(false),
       // Ctrl+Backspace.
@@ -178,9 +88,6 @@ pub(super) fn on_char(unit: u16) {
         };
         o.field.insert(&[high, unit]);
       }
-      // Other control characters: Enter, Esc and Tab are handled on key
-      // down, and Ctrl+letter shortcuts arrive here as 0x01..0x1A.
-      u if u < 0x20 || ctrl => return,
       u => o.field.insert(&[u]),
     }
     update_filter(o);
@@ -200,10 +107,11 @@ pub(super) fn on_key(key: VIRTUAL_KEY) -> bool {
     if leaving(o) {
       return Some(KeyAction::None);
     }
-    reset_blink(o);
     if key == VK_ESCAPE {
       // From a window, close outright; from the box, clear it first.
-      if o.highlight.is_none() && !o.field.is_empty() {
+      if o.input.filtering() && !o.field.is_empty() {
+        set_input(o, Input::Filter(None));
+        reset_blink(o);
         o.field.clear();
         update_filter(o);
         return Some(KeyAction::None);
@@ -215,14 +123,13 @@ pub(super) fn on_key(key: VIRTUAL_KEY) -> bool {
       return Some(match highlighted_index(o) {
         Some(index) => KeyAction::Activate(index),
         None => {
-          let first = layout_order(o).first().copied();
-          set_highlight(o, first);
+          move_highlight(o, Navigation::Tab(false));
           KeyAction::None
         }
       });
     }
     if key == VK_TAB {
-      cycle_highlight(o, shift);
+      move_highlight(o, Navigation::Tab(shift));
       return Some(KeyAction::None);
     }
     let direction = match key {
@@ -232,19 +139,17 @@ pub(super) fn on_key(key: VIRTUAL_KEY) -> bool {
       VK_DOWN => Some(Direction::Down),
       _ => None,
     };
-    if o.highlight.is_some() {
-      if let Some(direction) = direction {
-        move_highlight(o, direction);
+    if let Some(direction) = direction {
+      let caret = o.input.filtering()
+        && !o.field.is_empty()
+        && matches!(direction, Direction::Left | Direction::Right);
+      if !caret {
+        move_highlight(o, Navigation::Arrow(direction));
+        return Some(KeyAction::None);
       }
-      return direction.map(|_| KeyAction::None);
     }
-    // The search box has focus: Down enters the grid, and Left and Right
-    // move the caret.
-    if let Some(direction) = direction
-      && matches!(direction, Direction::Up | Direction::Down)
-    {
-      move_highlight(o, direction);
-      return Some(KeyAction::None);
+    if !o.input.filtering() {
+      return None;
     }
     let motion = match key {
       VK_LEFT if ctrl => Motion::WordLeft,
@@ -254,11 +159,14 @@ pub(super) fn on_key(key: VIRTUAL_KEY) -> bool {
       VK_HOME => Motion::Home,
       VK_END => Motion::End,
       VK_DELETE => {
+        set_input(o, Input::Filter(None));
+        reset_blink(o);
         o.field.delete(ctrl);
         update_filter(o);
         return Some(KeyAction::None);
       }
       VK_A if ctrl => {
+        reset_blink(o);
         o.field.select_all();
         draw_search(o);
         apply(o, o.openness);
@@ -266,6 +174,7 @@ pub(super) fn on_key(key: VIRTUAL_KEY) -> bool {
       }
       _ => return None,
     };
+    reset_blink(o);
     o.field.move_caret(motion, shift);
     draw_search(o);
     apply(o, o.openness);
@@ -284,4 +193,74 @@ enum KeyAction {
   None,
   Close,
   Activate(usize),
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use Direction::*;
+  use Input::*;
+  use Navigation::*;
+
+  #[test]
+  fn handoff_in_filtered_rows() {
+    let area = Rect {
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 800,
+    };
+    let r = Rect {
+      right: 800,
+      bottom: 600,
+      ..Rect::default()
+    };
+    let items = [r.offset(850, 620), r, r.offset(0, 620), r.offset(850, 0)];
+    let grid = crate::layout::layout(&items, area, 24);
+    // Only four windows remain, in a different order from the original stack.
+    let [a, b, c, d] = [1, 3, 4, 7].map(|n| HWND(n as _));
+    let key = |input, action| navigate(&grid, &[d, a, c, b], area, input, action);
+    let start = Filter(None);
+    assert_eq!(key(start, Arrow(Down)), Keyboard(a));
+    assert_eq!(key(start, Tab(false)), Keyboard(a));
+    assert_eq!(key(start, Tab(true)), Keyboard(d));
+    assert_eq!(key(start, Arrow(Right)), start);
+    let hover = start.motion(Some(b));
+    assert_eq!(hover, Filter(Some(b)));
+    assert_eq!(key(hover, Arrow(Right)), Keyboard(b));
+    assert_eq!(key(hover, Arrow(Down)), Keyboard(d));
+    assert_eq!(key(hover, Tab(false)), Keyboard(c));
+    assert_eq!(key(hover, Tab(true)), Keyboard(a));
+    assert_eq!(key(Keyboard(b), Arrow(Up)), start);
+    let gap = Keyboard(d).motion(None);
+    assert_eq!(gap, Mouse(None));
+    assert_eq!(key(gap, Arrow(Up)), start);
+    assert_eq!(key(gap.motion(Some(c)), Arrow(Right)), Keyboard(d));
+    assert_eq!(key(Keyboard(d), Tab(false)), Keyboard(a));
+    assert_eq!(key(Keyboard(a), Tab(true)), Keyboard(d));
+  }
+
+  #[test]
+  fn leave_and_disappearance_have_different_focus_rules() {
+    let hwnd = HWND(1 as _);
+    let selected = Keyboard(hwnd);
+    assert_eq!(selected.clear_hover(), selected);
+    assert_eq!(selected.lost_window(), Filter(None));
+    let mouse = selected.motion(Some(hwnd));
+    assert_eq!(mouse.clear_hover(), Mouse(None));
+    assert_eq!(mouse.lost_window(), Mouse(None));
+    assert_eq!(Filter(Some(hwnd)).lost_window(), Filter(None));
+    for action in [Tab(true), Tab(false), Arrow(Down)] {
+      assert_eq!(
+        navigate(
+          &Layout::default(),
+          &[],
+          Rect::default(),
+          Filter(None),
+          action
+        ),
+        Filter(None)
+      );
+    }
+  }
 }

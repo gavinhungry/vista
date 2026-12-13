@@ -344,11 +344,10 @@ struct Overlay {
   yielding_focus: bool,
   /// Window to give the foreground once the overlay has closed.
   pending_focus: Option<(HWND, u32)>,
-  /// Window selected with the keyboard; `None` means the search box has
-  /// focus. Lifted, like the hovered window.
-  highlight: Option<HWND>,
-  /// Window under the mouse, lifted. Doesn't affect keyboard focus.
-  hovered: Option<HWND>,
+  // Layout inputs are in enumeration or filtered order, not necessarily Z order.
+  grid: layout::Layout,
+  grid_windows: Vec<HWND>,
+  input: Input,
   /// Whether a WM_MOUSELEAVE has been requested.
   tracking_leave: bool,
   /// Last cursor position seen, so only real moves change the hover.
@@ -553,8 +552,9 @@ pub fn create() -> Result<()> {
       handing_off: false,
       yielding_focus: false,
       pending_focus: None,
-      highlight: None,
-      hovered: None,
+      input: Input::Filter(None),
+      grid: layout::Layout::default(),
+      grid_windows: Vec::new(),
       tracking_leave: false,
       last_cursor: POINT::default(),
       area: Rect::default(),
@@ -1330,6 +1330,11 @@ pub fn show(config: &Config) {
     let (hwnd, was_handing_off, yielded) = with(|o| {
       o.animate = animate;
       start_animation(o, 1.0);
+      unsafe {
+        let _ = GetCursorPos(&mut o.last_cursor);
+      }
+      reset_blink(o);
+      draw_search(o);
       o.pending_focus = None;
       (
         o.hwnd,
@@ -1389,7 +1394,10 @@ pub fn show(config: &Config) {
   };
   let rects: Vec<Rect> = windows.iter().map(|w| to_client(w.rect)).collect();
   let gap = scale(dpi, 24);
-  let dests = layout::layout(&rects, area, gap);
+  let grid = layout::layout(&rects, area, gap);
+  if grid.slots.is_empty() && !windows.is_empty() {
+    return;
+  }
 
   let ok = with(|o| -> Result<()> {
     o.animate = animate;
@@ -1428,7 +1436,9 @@ pub fn show(config: &Config) {
     // Thumbnails stack in registration order, so go bottom-most first to
     // match the real Z order while windows overlap.
     let mut slots = Vec::with_capacity(windows.len());
-    for (window, dest) in windows.iter().zip(&dests).rev() {
+    o.grid_windows = windows.iter().map(|w| w.hwnd).collect();
+    o.grid = grid;
+    for (window, dest) in windows.iter().zip(&o.grid.slots).rev() {
       let to = RectF::from(*dest);
       let (from, content) = if window.minimized {
         let w = to.width * CARD_START_SCALE;
@@ -1465,8 +1475,7 @@ pub fn show(config: &Config) {
     o.slots = slots;
     o.field.clear();
     o.high_surrogate = None;
-    o.highlight = None;
-    o.hovered = None;
+    o.input = Input::Filter(None);
     o.search_hover = SearchHit::Outside;
     reset_blink(o);
     // Nothing is hovered until the mouse actually moves.
@@ -1738,8 +1747,7 @@ fn on_handover() {
 }
 
 fn start_animation(o: &mut Overlay, to: f32) {
-  set_hover(o, None);
-  set_highlight(o, None);
+  set_input(o, Input::Filter(None));
   let distance = (to - o.openness).abs();
   o.animation = Some(Animation {
     landing_presented: false,
@@ -2069,8 +2077,10 @@ fn finish_close() {
     o.openness = 0.0;
     o.detail_alpha = 0.0;
     o.dirty_stack = false;
-    o.highlight = None;
-    o.hovered = None;
+    o.grid = layout::Layout::default();
+    o.grid_windows.clear();
+    o.dragging = false;
+    o.input = Input::Filter(None);
     o.handing_off = false;
     o.yielding_focus = false;
     o.capture_start = None;
@@ -2299,7 +2309,7 @@ fn on_button_down(lparam: LPARAM) -> bool {
     }
     let pos = search_pos_at(o, x);
     o.field.set_caret(pos, key_down(VK_SHIFT));
-    set_highlight(o, None);
+    set_input(o, Input::Filter(None));
     reset_blink(o);
     o.dragging = true;
     refresh_search(o);
@@ -2334,7 +2344,7 @@ fn on_double_click(lparam: LPARAM) {
     }
     let pos = search_pos_at(o, x);
     o.field.select_word_at(pos);
-    set_highlight(o, None);
+    set_input(o, Input::Filter(None));
     reset_blink(o);
     refresh_search(o);
   });
@@ -2352,7 +2362,7 @@ fn on_click(lparam: LPARAM) {
   if search != SearchHit::Outside {
     with(|o| {
       reset_blink(o);
-      set_highlight(o, None);
+      set_input(o, Input::Filter(None));
       if search == SearchHit::Clear {
         o.field.clear();
         // The button goes with the text.
@@ -2378,20 +2388,6 @@ fn slot_under_cursor(o: &Overlay) -> Option<usize> {
     let _ = ScreenToClient(o.hwnd, &mut pt);
   }
   hit_test(o, pt.x as f32, pt.y as f32)
-}
-
-/// Tracks the slot under the cursor, which is lifted. Only while the overlay
-/// is fully open and still. Hover is independent of keyboard focus.
-fn hover_from_cursor(o: &mut Overlay) {
-  let settled = o.animation.is_none() && o.openness >= 1.0 && !o.handing_off;
-  if settled {
-    let index = slot_under_cursor(o);
-    set_hover(o, index);
-    // Once a window is selected, the selection follows the mouse.
-    if o.highlight.is_some() && index.is_some() {
-      set_highlight(o, index);
-    }
-  }
 }
 
 /// A value easing towards a target over time; retargeting starts from
@@ -2447,35 +2443,64 @@ impl Fade {
   }
 }
 
-/// Selects a slot with the keyboard, outlined, or with `None` gives focus
-/// back to the search box.
-fn set_highlight(o: &mut Overlay, index: Option<usize>) {
-  let hwnd = index.map(|i| o.slots[i].window.hwnd);
-  if hwnd == o.highlight {
+/// Input routing and the single preview to lift. Hover can coexist with a
+/// focused filter; after keyboard navigation a gap leaves the filter unfocused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Input {
+  Filter(Option<HWND>),
+  Keyboard(HWND),
+  Mouse(Option<HWND>),
+}
+
+impl Input {
+  fn filtering(self) -> bool {
+    matches!(self, Self::Filter(_))
+  }
+
+  fn highlight(self) -> Option<HWND> {
+    match self {
+      Self::Keyboard(hwnd) => Some(hwnd),
+      Self::Mouse(hwnd) | Self::Filter(hwnd) => hwnd,
+    }
+  }
+
+  fn motion(self, hwnd: Option<HWND>) -> Self {
+    if self.filtering() {
+      Self::Filter(hwnd)
+    } else {
+      Self::Mouse(hwnd)
+    }
+  }
+
+  fn clear_hover(self) -> Self {
+    if matches!(self, Self::Keyboard(_)) {
+      self
+    } else {
+      self.motion(None)
+    }
+  }
+
+  fn lost_window(self) -> Self {
+    match self {
+      Self::Keyboard(_) => Self::Filter(None),
+      _ => self.clear_hover(),
+    }
+  }
+}
+
+fn set_input(o: &mut Overlay, input: Input) {
+  if input == o.input {
     return;
   }
-  let focus_moved = hwnd.is_none() != o.highlight.is_none();
-  o.highlight = hwnd;
+  let focus_moved = input.filtering() != o.input.filtering();
+  o.input = input;
   if focus_moved {
+    if input.filtering() {
+      reset_blink(o);
+    }
     draw_search(o);
   }
-  update_lifts(o, focus_moved);
-}
-
-/// Tracks the slot under the mouse, and lifts it.
-fn set_hover(o: &mut Overlay, index: Option<usize>) {
-  let hwnd = index.map(|i| o.slots[i].window.hwnd);
-  if hwnd != o.hovered {
-    o.hovered = hwnd;
-    update_lifts(o, false);
-  }
-}
-
-/// Lifts one slot and lowers the rest: the keyboard selection if there is
-/// one (it follows the mouse while it's over a window anyway), otherwise
-/// the hovered slot.
-fn update_lifts(o: &mut Overlay, force_apply: bool) {
-  let lifted = o.highlight.or(o.hovered);
+  let lifted = input.highlight();
   for slot in &mut o.slots {
     let lifted = Some(slot.window.hwnd) == lifted;
     slot
@@ -2483,14 +2508,16 @@ fn update_lifts(o: &mut Overlay, force_apply: bool) {
       .retarget(if lifted { 1.0 } else { 0.0 }, o.animate, HOVER_FADE);
   }
   // Animated changes are picked up by tick(); apply instant ones now.
-  if !o.animate || force_apply {
+  if !o.animate || focus_moved {
     apply(o, o.openness);
   }
 }
 
 fn highlighted_index(o: &Overlay) -> Option<usize> {
-  let hwnd = o.highlight?;
-  o.slots.iter().position(|s| s.window.hwnd == hwnd)
+  let hwnd = o.input.highlight()?;
+  o.slots
+    .iter()
+    .position(|s| s.visible && s.window.hwnd == hwnd)
 }
 
 fn on_mouse_move() {
@@ -2504,7 +2531,6 @@ fn on_mouse_move() {
     }
     if pt != o.last_cursor {
       o.last_cursor = pt;
-      hover_from_cursor(o);
       let mut client = pt;
       unsafe {
         let _ = ScreenToClient(o.hwnd, &mut client);
@@ -2515,6 +2541,9 @@ fn on_mouse_move() {
         o.field.set_caret(pos, true);
         reset_blink(o);
         refresh_search(o);
+      } else if o.animation.is_none() && o.openness >= 1.0 && !o.handing_off {
+        let hovered = hit_test(o, client.x as f32, client.y as f32).map(|i| o.slots[i].window.hwnd);
+        set_input(o, o.input.motion(hovered));
       }
       let hit = search_hit(o, client.x as f32, client.y as f32);
       if hit != o.search_hover {
@@ -2704,13 +2733,6 @@ fn remove_slot(o: &mut Overlay, index: usize) {
       Content::None => {}
     }
   }
-  if o.highlight == Some(slot.window.hwnd) {
-    o.highlight = None;
-    draw_search(o);
-  }
-  if o.hovered == Some(slot.window.hwnd) {
-    o.hovered = None;
-  }
   if let Some(scene) = &o.scene {
     corners::remove(&scene.top, &mut slot.caps.borrow_mut());
     if let Some(capture) = slot.capture.take() {
@@ -2753,14 +2775,24 @@ fn redraw_resized_cards(o: &mut Overlay) {
 fn relayout(o: &mut Overlay) {
   let visible: Vec<usize> = (0..o.slots.len()).filter(|&i| o.slots[i].visible).collect();
   let rects: Vec<Rect> = visible.iter().map(|&i| o.slots[i].layout_rect).collect();
-  let dests = layout::layout(&rects, o.area, o.gap);
+  o.grid = layout::layout(&rects, o.area, o.gap);
+  o.grid_windows = visible
+    .iter()
+    .zip(&o.grid.slots)
+    .map(|(&i, _)| o.slots[i].window.hwnd)
+    .collect();
+  if let Some(hwnd) = o.input.highlight()
+    && !o.grid_windows.contains(&hwnd)
+  {
+    set_input(o, o.input.lost_window());
+  }
   let progress = o.relayout.current();
   for slot in &mut o.slots {
     slot.prev_to = RectF::lerp(slot.prev_to, slot.to, progress);
     slot.to = slot.prev_to;
   }
-  for (&i, dest) in visible.iter().zip(dests) {
-    o.slots[i].to = RectF::from(dest);
+  for (&i, dest) in visible.iter().zip(&o.grid.slots) {
+    o.slots[i].to = RectF::from(*dest);
   }
   redraw_resized_cards(o);
   o.relayout = Fade::at(0.0);
@@ -2793,7 +2825,7 @@ fn update_filter(o: &mut Overlay) {
 fn on_middle_click(lparam: LPARAM) {
   let (x, y) = mouse_point(lparam);
   let target = with(|o| {
-    if o.handing_off || o.animation.is_some() {
+    if o.dragging || o.handing_off || o.animation.is_some() {
       return None;
     }
     let index = hit_test(o, x, y)?;
@@ -2810,6 +2842,9 @@ fn update_cursor() {
   let cursor = with(|o| {
     if leaving(o) {
       return IDC_ARROW;
+    }
+    if o.dragging {
+      return IDC_IBEAM;
     }
     match o.search_hover {
       SearchHit::Box => return IDC_IBEAM,
@@ -2890,7 +2925,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
     WM_MOUSELEAVE => {
       with(|o| {
         o.tracking_leave = false;
-        set_hover(o, None);
+        // A move straight onto the taskbar can leave without a final
+        // WM_MOUSEMOVE. A synthetic leave mustn't cancel keyboard selection.
+        let mut pt = POINT::default();
+        if !o.dragging && unsafe { GetCursorPos(&mut pt) }.is_ok() && pt != o.last_cursor {
+          o.last_cursor = pt;
+          set_input(o, o.input.motion(None));
+        } else {
+          set_input(o, o.input.clear_hover());
+        }
         if o.search_hover != SearchHit::Outside {
           o.search_hover = SearchHit::Outside;
           refresh_search(o);
@@ -2922,7 +2965,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
       LRESULT(0)
     }
     WM_RBUTTONUP => {
-      if !with(|o| leaving(o)) {
+      if !with(|o| leaving(o) || o.dragging) {
         close();
       }
       LRESULT(0)

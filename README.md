@@ -39,12 +39,21 @@ Usage
 | Click a window                 | Switch to it                     |
 | Middle-click a window          | Close it                         |
 | Type                           | Filter windows by title or app   |
-| Down, then arrow keys          | Pick a window with the keyboard  |
+| Down, then arrow keys          | Navigate the previews            |
 | Tab / Shift+Tab                | Next / previous window           |
-| `/`                            | Back to the search box           |
-| Enter                          | Pick first window / switch to it |
+| `/` outside the search box     | Back to the search box           |
+| Enter                          | Switch to preview or pick first  |
 | Esc                            | Clear the filter, or close       |
 | Right-click or background      | Close the overview               |
+
+Vista arranges previews in rows or columns, whichever lets them fill more
+space. Tab follows that order and wraps. With nothing highlighted, Tab
+starts at the first preview, Shift+Tab at the last.
+
+Hover a preview to zoom it. Arrow keys, Tab and Enter start from the zoomed
+preview. Hovering keeps the search box focused if you're typing, so Left
+and Right still move the caret when there's text. Up from the top of the
+grid returns to search. Typing from the grid also returns to search.
 
 Configuration
 -------------
